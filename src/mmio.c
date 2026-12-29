@@ -299,9 +299,8 @@ void dfs_bitmap(log_table_t* table, void* dst, void* end) {
 
 void _checkpoint_mmio(mmio_t *mmio) {
   PRINT("start checkpointing: mmio->ino=%lu mmio->fsize = %d", mmio->ino,mmio->fsize);
-  bravo_read_lock(&mmio->rwlock); /* if somebody is still there wait, for what is not written back now is lost */
+  /* No lock: the caller has the mutexes of all descriptors. At the end of the program it may have the lock itself. */
   dfs_bitmap(mmio->radixlog.skip,mmio->start,mmio->start + mmio->fsize);
-  bravo_read_unlock(&mmio->rwlock);
   PRINT("complete checkpointing mmio->ino=%lu", mmio->ino);
 }
 
@@ -316,6 +315,18 @@ static inline void turn_bits(unsigned long *map, unsigned int start, unsigned in
     __sync_fetch_and_xor(map, mask);
   else
     *map ^= mask;
+}
+
+/* Blocks of TABLE that have been written as a whole no longer count line by line. SHARED as above */
+static inline void forget_lines(log_table_t *table, unsigned int start, unsigned int nbits, bool shared) {
+  const unsigned long mask = (nbits < BITS_PER_LONG ? (1UL << nbits) - 1 : ~0UL) << start;
+
+  if (!(table->bitmap[0] & mask))
+    return;
+  if (shared)
+    __sync_fetch_and_and(&table->bitmap[0], ~mask);
+  else
+    table->bitmap[0] &= ~mask;
 }
 
 static inline void log_bitmap(Log* blog, bitmap_Op_log* boplog, int* blog_index, unsigned long* bitmap, unsigned int start, unsigned int nbits) {
@@ -669,7 +680,6 @@ do {                                                                            
     if (write_back_) memcpy(dst + dst_offset, src,PAGE_SIZE);                         \
     PRINT("log memcpy(%p, %d, %p, %lu)\n", dst, dst_offset, src ,PAGE_SIZE);          \
   }                                                                                   \
-  if (test_bit(index,table->bitmap)) turn_bits(table->bitmap,index,1,fgl_);           \
   log_bitmap(blog,boplog,&blog_index,table->bitmap_valid,index,1);                    \
 } while(0) 
 
@@ -856,8 +866,8 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
   } else {
     if (prev_table->index!=63 && prev_table->offset + TABLE_SIZE[prev_table->type] <= (unsigned long)offset && prev_table->offset + 2 * TABLE_SIZE[prev_table->type] >= (unsigned long)(offset + len)) {
       PRINT("use next prev_table %d", prev_table->type);
-      use_table(prev_table->parent, prev_table->index + 1);
       log_table_t* next = get_table_entry(prev_table->parent,prev_table->index + 1);
+      use_table(prev_table->parent, prev_table->index + 1);
       subtree = next;
     } else {
       PRINT("use new table");
@@ -886,10 +896,11 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
       //if (table->type == TABLE || log_len > TABLE_SIZE[table->type - 2])
       if (table->type <= LMD && (table->type == TABLE || log_len > TABLE_SIZE[table->type - 1]) )
         break;  
+      log_table_t *next = get_table_entry(table, index); /* before the bit says that it is there */
       use_table(table, index);
       if (fgl) lock_table(table,index,IWLOCK);
       PRINT("table = %p subtree = %p test bit bitmap = %d test valid = %d",table, subtree, test_bit(3, table->bitmap),test_bit(3, table->bitmap_valid));
-      table = get_table_entry(table,index);
+      table = next;
     }
     PRINT("table = %p",table);
     PRINT("index = %lu, table->type = %d log_len = %lu", index, table->type, log_len);
@@ -999,20 +1010,26 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
   
   FENCE();
   PRINT("mfence");
+  PRINT("blog_index = %d\n",blog_index); 
+  
+  /* From here on the write counts. This comes after everything else, for the program may end at any place, see exit. */
+  for (int i = 0; i <= blog_index; i++) {
+    PRINT("i = %d bitmap = %p start = %d, nbits = %d",i, boplog[i].bitmap,boplog[i].start,boplog[i].nbits);
+    turn_bits(boplog[i].bitmap,boplog[i].start,boplog[i].nbits,fgl && boplog[i].type >= TABLE);
+    if (boplog[i].type >= TABLE)
+      forget_lines(boplog[i].locked_entry,boplog[i].start,boplog[i].nbits,fgl);
+    FLUSH(boplog[i].bitmap,sizeof(*boplog[i].bitmap));
+  }
   /* Other threads may make the file longer at the same time: the greatest length counts. */
   for (off_t old = mmio->fsize; old < offset + ret; old = mmio->fsize)
     if (__sync_bool_compare_and_swap(&mmio->fsize, old, offset + ret)) {
       PRINT("update mmio->fsize=%lu ret = %lu", offset + ret,ret);
       break;
     }
-  
-  PRINT("blog_index = %d\n",blog_index); 
-  
+
   PRINT("before unlock\n");
-  for (int i = 0; i <= blog_index; i++) {
-    PRINT("i = %d bitmap = %p start = %d, nbits = %d",i, boplog[i].bitmap,boplog[i].start,boplog[i].nbits);
-    turn_bits(boplog[i].bitmap,boplog[i].start,boplog[i].nbits,fgl && boplog[i].type >= TABLE);
-    if (fgl) {
+  if (fgl) {
+    for (int i = 0; i <= blog_index; i++) {
       if (boplog[i].type >= TABLE) {
         log_table_t* table = (log_table_t*)boplog[i].locked_entry;
         PRINT("table = %p start = %u end = %u",table,boplog[i].start,boplog[i].start + boplog[i].nbits);
@@ -1028,12 +1045,10 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
         CLEAN_FULLLOCK(&(table->lock[boplog[i].index]));
       }
     }
-    FLUSH(boplog[i].bitmap,sizeof(*boplog[i].bitmap));
-  }
-  PRINT("end write fd = %d fgl = %d\n",fd, fgl); 
-  if (!fgl) {
+  } else {
     CLEAN_FULLLOCK(&(mmio->lock));
   }
+  PRINT("end write fd = %d fgl = %d\n",fd, fgl); 
   /*
   if (mmio->ref > 1) {
     increase_counter(&mmio->write);
