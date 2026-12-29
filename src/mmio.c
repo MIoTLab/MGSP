@@ -747,7 +747,7 @@ do {                                                                            
   PRINT("WRITE_MIDDLE_BLOCK len = %d\n", length * MIN_SIZE);                               \
 } while (0)
 
-ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid) {
+static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid) {
   PRINT("tid = %d\n", tid);
   PRINT("mmio=%p, offset=%ld, buf=%p, len=%ld\n", mmio, offset, buf, len); 
   /*
@@ -997,6 +997,31 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   }
   bravo_read_unlock(&mmio->rwlock);
   return (ssize_t)ret;
+}
+
+/*
+ * How much of a write fits into one entry of the metadata log. That has room for MAX_BITMAP_NUMBER bitmaps: one for every
+ * table and one for a part of a block at either end.
+ */
+static inline off_t part_for_one_entry(off_t offset, off_t len) {
+  const off_t size = TABLE_SIZE[TABLE], tables = (offset + len - 1) / size - offset / size + 1;
+  const int first = offset % PAGE_SIZE != 0, last = (offset + len) % PAGE_SIZE != 0;
+  off_t whole = MAX_BITMAP_NUMBER - first; /* tables, up to the end of one of them */
+
+  if (__glibc_likely(tables + first + last <= MAX_BITMAP_NUMBER))
+    return len;
+  if (whole > tables - 1)
+    whole = tables - 1;
+  return (offset / size + whole) * size - offset;
+}
+
+/* A write of up to 1.75 MB is always atomic. A longer one may take several entries, and then each of its parts is. */
+ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid) {
+  off_t ret = 0;
+
+  while (len > ret)
+    ret += write_part(mmio, fd, offset + ret, buf + ret, part_for_one_entry(offset + ret, len - ret), tid);
+  return ret;
 }
 
 /* The lowest table that has all of the range, or the one above it if the range is a whole table */

@@ -210,7 +210,7 @@ int open64(const char *pathname, int flags, ...) {
 
 ssize_t read(int fd, void *buf, size_t len) {
   file_t *file;
-  int ret;
+  ssize_t ret;
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
@@ -238,7 +238,7 @@ ssize_t write(int fd, const void *buf, size_t len) {
   //call_number[0]++;
   //gettimeofday(&tv_begin[0], NULL);
   file_t *file;
-  int ret;
+  ssize_t ret;
   file = get_file(fd);
   if (__glibc_likely(file != NULL)) {
     MUTEX_LOCK(&file->mutex);    
@@ -269,7 +269,7 @@ ssize_t pread64(int fd, void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
-  int ret;
+  ssize_t ret;
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
@@ -296,7 +296,7 @@ ssize_t pwrite64(int fd, const void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
-  int ret;
+  ssize_t ret;
 
   file = get_file(fd);
 
@@ -323,7 +323,7 @@ ssize_t pread(int fd, void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
-  int ret;
+  ssize_t ret;
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
@@ -349,7 +349,7 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
-  int ret;
+  ssize_t ret;
 
   file = get_file(fd);
 
