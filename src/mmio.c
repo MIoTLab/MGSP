@@ -72,14 +72,6 @@ static inline bool check_expend(mmio_t *mmio, off_t offset, size_t len) {
   }
 }
 
-static inline bool check_fsize(mmio_t *mmio, off_t offset, off_t len) {
-  if (mmio->fsize < (offset + len)) {
-    return true;
-  } else {
-    return false;
-  }
-}
-
 static inline void increase_counter(unsigned long *cnt) {
   unsigned long old, new;
   do {
@@ -1129,10 +1121,11 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
   /*
    * Check the file size to see if the requested read is possible.
    */
-  if (check_fsize(mmio, offset, len)) {
+  const off_t fsize = *(volatile off_t *)&mmio->fsize; /* once: it can become longer at any time, and BUF does not */
+  if (__glibc_unlikely(offset >= fsize || len > (size_t)(fsize - offset))) {
     PRINT("the requested length %ld + %lu exceeds the file size %ld.",
-          offset,len,mmio->fsize);
-    len = mmio->fsize > offset ? mmio->fsize - offset : 0;
+          offset,len,fsize);
+    len = fsize > offset ? fsize - offset : 0;
     PRINT("the reset length = %lu",len);
     if (len == 0) {
       PRINT("Empty file, return");
@@ -1204,6 +1197,8 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
       unsigned long log_index1 = find_first_bit_from_index(table->bitmap,PTRS_PER_TABLE,index);
       unsigned long log_index2 = find_first_bit_from_index(table->bitmap_valid,PTRS_PER_TABLE,index);
       unsigned long log_index = log_index1 > log_index2 ? log_index2 : log_index1;
+      if (log_index == index) /* another thread has just taken this table into use, for other blocks than ours */
+        continue;
       PRINT("index = %lu, log_index = %lu src_offset = %lu len - ret = %lu",index, log_index, src_offset, len-ret);
       log_len = (log_index - index) * log_size - (off & (log_size - 1)); /* up to the beginning of that block */
       if (log_len > len - ret) log_len = len - ret;
