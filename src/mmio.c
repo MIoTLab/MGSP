@@ -694,14 +694,14 @@ do {                                                                            
   if (test_bit(left_index,log_entry->bitmap)) {                                            \
     bitmap = ~(~0UL >> (BITS_PER_LONG - left_index - 1) | log_entry->bitmap[0]);           \
     next = __ffs(bitmap);                                                                  \
-    next = (next > right_index + 1 || next == 0 || next == 63) ? right_index + 1 : next;   \
+    next = (next > right_index + 1 || next == 0 || bitmap == 0) ? right_index + 1 : next;   \
     length = next - left_index;                                                            \
     NTSTORE(dst + dst_off_, src + src_offset, length * MIN_SIZE);                           \
     PRINT("middle block: ntstore(%p, %p, %d)", dst + dst_off_, src + src_offset, length * MIN_SIZE); \
   } else {                                                                                 \
     bitmap = ~0UL << left_index & log_entry->bitmap[0];                                    \
     next = __ffs(bitmap);                                                                  \
-    next = (next > right_index + 1 || next == 0 || next == 63) ? right_index + 1 : next;   \
+    next = (next > right_index + 1 || next == 0 || bitmap == 0) ? right_index + 1 : next;   \
     length = next - left_index;                                                            \
     NTSTORE(log_ + log_offset, src + src_offset, length * MIN_SIZE);                       \
     PRINT("middle block log: ntstore(%p, %p, %d)", log_ + log_offset, src + src_offset, length * MIN_SIZE); \
@@ -1237,7 +1237,7 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
             PRINT("bit seted"); 
             bitmap = ~(~0UL >> (BITS_PER_LONG - left_index - 1) | log_entry->bitmap[0]);
             next = __ffs(bitmap);
-            next = (next > (unsigned long)right_index + 1 || next == 0 || next == 63) ? (unsigned long)right_index + 1 : next;
+            next = (next > (unsigned long)right_index + 1 || next == 0 || bitmap == 0) ? (unsigned long)right_index + 1 : next;
             len = next - left_index;
             memcpy(dst + dst_offset, log_ + log_offset, len * MIN_SIZE);
             PRINT("memcpy(%p,%p,%u)",dst + dst_offset, log_ + log_offset, len * MIN_SIZE);
@@ -1245,7 +1245,7 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
             PRINT("bit not seted");
             bitmap = ~0UL << left_index & log_entry->bitmap[0];
             next = __ffs(bitmap);
-            next = (next > (unsigned long)right_index + 1 || next == 0 || next == 63) ? (unsigned long)right_index + 1 : next;
+            next = (next > (unsigned long)right_index + 1 || next == 0 || bitmap == 0) ? (unsigned long)right_index + 1 : next;
             len = next - left_index;
             memcpy(dst + dst_offset, src + src_offset, len * MIN_SIZE);
             PRINT("memcpy(%p,%p,%u)",dst + dst_offset, src + src_offset, len * MIN_SIZE);
