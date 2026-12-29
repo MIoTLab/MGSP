@@ -12,7 +12,12 @@
 
 #define BILLION 1000000000L
 #define N 9
+#ifndef NR_ENTRIES /* tests/lock.c wants few */
 #define NR_ENTRIES 4096
+#endif
+
+/* How this thread has the lock: the slot that is meant for it may be another thread's. */
+static __thread bool has_slot;
 
 volatile bravo_rwlock_t *visible_readers[NR_ENTRIES] = {
     0,
@@ -45,7 +50,8 @@ void bravo_rwlock_init(bravo_rwlock_t *l) {
 
 void bravo_rwlock_destroy(bravo_rwlock_t *l) {
   int s;
-  bravo_write_lock(l);
+  bravo_write_lock(l);   /* waits until the last thread has left */
+  bravo_write_unlock(l); /* a lock that is held must not be destroyed */
   s = pthread_rwlock_destroy(&l->underlying);
   if (__glibc_unlikely(s != 0)) {
     perror("pthread_rwlock_destroy");
@@ -62,6 +68,7 @@ void bravo_read_lock(bravo_rwlock_t *l) {
 
     if (__sync_bool_compare_and_swap(&visible_readers[slot], NULL, l)) {
       if (l->rbias) {
+        has_slot = true;
         return;
       }
 
@@ -70,6 +77,7 @@ void bravo_read_lock(bravo_rwlock_t *l) {
   }
 
   /* slow-path */
+  has_slot = false;
   s = pthread_rwlock_rdlock(&l->underlying);
   if (__glibc_unlikely(s != 0)) {
     perror("pthread_rwlock_rdlock");
@@ -97,6 +105,7 @@ int bravo_read_trylock(bravo_rwlock_t *l) {
 
     if (__sync_bool_compare_and_swap(&visible_readers[slot], NULL, l)) {
       if (l->rbias) {
+        has_slot = true;
         return 0;
       }
 
@@ -105,6 +114,7 @@ int bravo_read_trylock(bravo_rwlock_t *l) {
   }
 
   /* slow-path */
+  has_slot = false;
   s = pthread_rwlock_tryrdlock(&l->underlying);
   if (__glibc_unlikely(s != 0)) {
     return s;
@@ -128,8 +138,8 @@ void bravo_read_unlock(bravo_rwlock_t *l) {
 
   slot = bravo_hash(l);
 
-  if (visible_readers[slot] != NULL) {
-    visible_readers[slot] = NULL;
+  if (has_slot) {
+    __atomic_store_n(&visible_readers[slot], NULL, __ATOMIC_RELEASE);
   } else {
     s = pthread_rwlock_unlock(&l->underlying);
     if (__glibc_unlikely(s != 0)) {
@@ -144,6 +154,7 @@ static inline void revocate(bravo_rwlock_t *l) {
   int s, i;
 
   l->rbias = false;
+  __sync_synchronize(); /* before the slots are read: a thread that comes now either sees this or is seen there */
 
   s = clock_gettime(CLOCK_MONOTONIC, &start);
   if (__glibc_unlikely(s != 0)) {

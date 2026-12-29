@@ -21,7 +21,9 @@ typedef struct hash_node_struct {
   struct list_head list;
 } hash_node_t;
 
-static hash_head_t file_hash[FILE_HASH_SIZE + 1] = {
+extern struct fops_struct posix;
+
+static hash_head_t file_hash[FILE_HASH_SIZE] = {
     0,
 };
 
@@ -29,71 +31,58 @@ static inline int get_hash_index(unsigned long ino) {
   return ino % FILE_HASH_SIZE;
 }
 
-void lock_hash() {
-  MUTEX_LOCK(&file_hash[FILE_HASH_SIZE].mutex);
-}
-
-void unlock_hash() {
-  MUTEX_UNLOCK(&file_hash[FILE_HASH_SIZE].mutex);
-}
-
 /*
- * Get the MMIO by inode number.
- * If there is no corresponding mmio, NULL is returned.
+ * The MMIO of a file that has just been opened, a new one if nobody else has the file open. All of this happens with the
+ * list locked: threads that open a file at the same moment must get the same MMIO, and a file that is just being closed
+ * has its length only after that. EMPTY: with O_TRUNC the file loses its contents. NULL if it cannot be mapped, for example
+ * because there is no space, with the error in errno.
  */
-mmio_t *get_mmio_hash(unsigned long ino) {
+mmio_t *get_mmio_hash(int fd, unsigned long dev, unsigned long ino, bool empty) {
   mmio_t *mmio;
-  hash_node_t *node;
-  int index;
-  index = get_hash_index(ino);
-  PRINT("index = %d ino = %d",index, ino);
-  /* Lock the list. */
-  MUTEX_LOCK(&file_hash[index].mutex);
-
-  if (!list_empty(&file_hash[index].head)) {
-    LIST_FOR_EACH_ENTRY(node, &file_hash[index].head, list) {
-      mmio = (mmio_t *)node->ptr;
-      if (ino == mmio->ino) {
-        mmio->ref++;
-        /* Unlock the list. */
-        MUTEX_UNLOCK(&file_hash[index].mutex);
-        return mmio;
-      }
-    }
-  }
-
-  /* Unlock the list. */
-  MUTEX_UNLOCK(&file_hash[index].mutex);
-  return NULL;
-}
-
-mmio_t *put_mmio_hash(unsigned long ino, mmio_t *mmio) {
-  mmio_t *tmp_mmio;
   hash_node_t *hnode;
-  int index;
+  struct stat statbuf;
+  int index, s;
 
   index = get_hash_index(ino);
-
   PRINT("index = %d ino = %d",index, ino);
   /* Lock the list. */
   MUTEX_LOCK(&file_hash[index].mutex);
 
-  /* First, check whether the same MMIO already exists in the list. */
   if (!list_empty(&file_hash[index].head)) {
     LIST_FOR_EACH_ENTRY(hnode, &file_hash[index].head, list) {
-      tmp_mmio = (mmio_t *)hnode->ptr;
-      if (ino == tmp_mmio->ino) {
+      mmio = (mmio_t *)hnode->ptr;
+      if (ino == mmio->ino && dev == mmio->dev) {
+        s = allow_writing(mmio, fd);
+        if (__glibc_likely(s == 0)) {
+          mmio->ref++;
+          set_lock_policy(mmio, FINELOCK);
+          if (empty)
+            mmio_truncate(mmio, fd, 0);
+        }
         /* Unlock the list. */
         MUTEX_UNLOCK(&file_hash[index].mutex);
-        tmp_mmio->ref++;
-        PRINT("tmp_mmio = %p tmp_mmio->ref = %d\n",tmp_mmio, tmp_mmio->ref);
-        return tmp_mmio;
+        if (__glibc_likely(s == 0))
+          return mmio;
+        errno = s;
+        return NULL;
       }
     }
   }
 
-  /* If the MMIO is not in the list, add the MMIO to the list. */
-  mmio->ref++;
+  /* If the MMIO is not in the list, add a new one to the list. */
+  mmio = NULL;
+  if ((!empty || posix.ftruncate(fd, 0) == 0) && kernel_fstat(fd, &statbuf) == 0)
+    mmio = get_new_mmio(fd, ino, statbuf.st_size);
+  if (__glibc_unlikely(mmio == NULL)) {
+    s = errno;
+    MUTEX_UNLOCK(&file_hash[index].mutex);
+    errno = s;
+    return NULL;
+  }
+  mmio->dev = dev;
+  mmio->ref = 1;
+  FLUSH(mmio, sizeof(mmio_t));
+  FENCE();
   hnode = (hash_node_t *)malloc(sizeof(hash_node_t));
   if (__glibc_unlikely(hnode == NULL)) {
     HANDLE_ERROR("malloc");
@@ -121,13 +110,14 @@ void delete_mmio_hash(int fd, file_t *file) {
   if (!list_empty(&file_hash[index].head)) {
     LIST_FOR_EACH_ENTRY_SAFE(hnode, tmp, &file_hash[index].head, list) {
       mmio = (mmio_t *)hnode->ptr;
-      if (ino == mmio->ino) {
+      if (mmio == file->mmio) {
         mmio->ref--;
         if (mmio->ref <= 0) {
-          _checkpoint_mmio(mmio);
           list_del(&hnode->list);
           free(hnode);
-          release_mmio(mmio, file->flags, fd);
+          release_mmio(mmio, fd);
+        } else if (mmio->ref == 1) {
+          set_lock_policy(mmio, FILELOCK);
         }
       }
     }

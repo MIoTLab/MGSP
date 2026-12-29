@@ -24,9 +24,17 @@ typedef struct freelist_struct {
 } flist_t;
 
 void init_allocator(void);
+void forget_lists(void);
+bool has_own_logs(void);
+void remove_logs(void);
 
-mmio_t *get_new_mmio(int fd, int flags, unsigned long ino, unsigned long fsize);
-void release_mmio(mmio_t *mmio, int flags, int fd);
+mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize);
+int descriptor_for_writing(mmio_t *mmio, int fd);
+int allow_writing(mmio_t *mmio, int fd);
+unsigned long get_max_length(void);
+void write_back_mmio(mmio_t *mmio, int fd);
+void release_mmio(mmio_t *mmio, int fd);
+void stop_releasing(void);
 
 log_table_t *alloc_log_table(table_type_t type);
 void free_log_table(log_table_t *table);
@@ -38,6 +46,7 @@ void *alloc_log_data(log_size_t log_size);
 void free_log_data(void *data, log_size_t log_size);
 
 flist_t *alloc_flist(unsigned long skip_unit);
+flist_t *alloc_local_flist(unsigned long skip_unit);
 fnode_t *get_fnode(void);
 void put_fnode(fnode_t *node);
 
@@ -61,7 +70,7 @@ void put_local_collector(fnode_t *node, flist_t *local_collector,
   do {                                                                    \
     fnode_t *node_;                                                       \
     if (__glibc_unlikely(provider_ == NULL)) {                            \
-      provider_ = alloc_flist(0);                                         \
+      provider_ = alloc_local_flist(0);                                   \
     }                                                                     \
     if (__glibc_unlikely(slist_empty(&provider_->list_head))) {           \
       fill_local_provider(provider_, global_);                            \
@@ -75,7 +84,7 @@ void put_local_collector(fnode_t *node, flist_t *local_collector,
   do {                                               \
     fnode_t *node_;                                  \
     if (__glibc_unlikely(collector_ == NULL)) {      \
-      collector_ = alloc_flist(global_->skip_unit);  \
+      collector_ = alloc_local_flist(global_->skip_unit); \
     }                                                \
     node_ = get_fnode();                             \
     node_->ptr = obj_;                               \

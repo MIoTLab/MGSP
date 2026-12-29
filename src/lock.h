@@ -2,6 +2,7 @@
 #define LIBNVMMIO_LOCK_H
 
 #include <pthread.h>
+#include <signal.h>
 
 #include "debug.h"
 
@@ -57,5 +58,22 @@
       HANDLE_ERROR("pthread_rwlock_unlock");                      \
     }                                                             \
   } while (0)
+
+/*
+ * Signals wait until something is done that must not be left half done, for a handler may end the program. Those of errors
+ * in this thread still come.
+ */
+static inline void hold_signals(sigset_t *before) {
+  sigset_t held;
+
+  sigfillset(&held);
+  sigdelset(&held, SIGSEGV);
+  sigdelset(&held, SIGBUS);
+  sigdelset(&held, SIGFPE);
+  sigdelset(&held, SIGILL);
+  pthread_sigmask(SIG_BLOCK, &held, before);
+}
+
+static inline void let_signals(const sigset_t *before) { pthread_sigmask(SIG_SETMASK, before, NULL); }
 
 #endif /* LIBNVMMIO_LOCK_H */

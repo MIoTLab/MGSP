@@ -1,11 +1,11 @@
 #include "allocator.h"
 
-#include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 #include "config.h"
 #include "debug.h"
@@ -22,13 +22,19 @@
 struct timeval tv_begin[num_time],tv_end[num_time];
 long long call_number[num_time];
 long long runtime_us[num_time];
-char address[10][255];
-int address_index = 0;
 
 extern unsigned long write_size;
 extern struct fops_struct posix;
-static char logdir_path[128];
+static char logdir_path[900];
 static unsigned long libnvmmio_pid;
+static struct { char *name; int number; } log_files[NR_LOG_SIZES + 3]; /* all that are in this directory */
+static int nr_log_files = 0;
+
+#ifdef Profile
+size_t total_fence_num = 0;
+size_t total_write_size = 0;
+size_t total_flush_size = 0;
+#endif
 
 static flist_t *global_log_list[NR_LOG_SIZES] = {
     NULL,
@@ -51,6 +57,10 @@ static __thread flist_t *local_mmio_collector = NULL;
 static flist_t *global_table_list = NULL;
 static __thread flist_t *local_table_provider = NULL;
 static __thread flist_t *local_table_collector = NULL;
+
+static pthread_key_t local_lists; /* set in every thread that has lists of its own */
+
+static pthread_rwlock_t releasing = PTHREAD_RWLOCK_INITIALIZER; /* shared by the threads that are in release_mmio */
 
 flist_t *alloc_flist(unsigned long skip_unit) {
   flist_t *new_list;
@@ -76,9 +86,56 @@ flist_t *alloc_flist(unsigned long skip_unit) {
   return new_list;
 }
 
+flist_t *alloc_local_flist(unsigned long skip_unit) {
+  if (__glibc_unlikely(pthread_setspecific(local_lists, &local_lists) != 0)) {
+    HANDLE_ERROR("pthread_setspecific");
+  }
+  return alloc_flist(skip_unit);
+}
+
+/* What is in a list of this thread goes to the global one, as one unit of it. */
+static void give_back(flist_t **local, flist_t *global) {
+  flist_t *list = *local;
+
+  if (list == NULL)
+    return;
+  *local = NULL;
+  if (!slist_empty(&list->list_head)) {
+    struct slist_head *last = list->list_head.next;
+    fnode_t *node;
+
+    while (last->next != NULL)
+      last = last->next;
+    node = SLIST_ENTRY(last, fnode_t, list);
+    MUTEX_LOCK(&global->mutex);
+    last->next = global->list_head.next;
+    global->list_head.next = list->list_head.next;
+    slist_push(&node->skip, &global->skip_head);
+    global->skip_cnt++;
+    MUTEX_UNLOCK(&global->mutex);
+  }
+  pthread_mutex_destroy(&list->mutex);
+  free(list);
+}
+
+/* Runs in a thread that ends. */
+static void give_back_local_lists(void *unused) {
+  (void)unused;
+  for (int i = 0; i < NR_LOG_SIZES; i++) {
+    give_back(&local_log_provider[i], global_log_list[i]);
+    give_back(&local_log_collector[i], global_log_list[i]);
+  }
+  give_back(&local_idx_provider, global_idx_list);
+  give_back(&local_idx_collector, global_idx_list);
+  give_back(&local_mmio_provider, global_mmio_list);
+  give_back(&local_mmio_collector, global_mmio_list);
+  give_back(&local_table_provider, global_table_list);
+  give_back(&local_table_collector, global_table_list);
+}
+
 inline fnode_t *get_fnode(void) {
   fnode_t *fnode;
-  fnode = (fnode_t *)malloc(sizeof(fnode));
+  fnode = (fnode_t *)malloc(sizeof(*fnode));
   if (__glibc_unlikely(fnode == NULL)) {
     HANDLE_ERROR("malloc");
   }
@@ -105,6 +162,7 @@ void fill_local_provider(flist_t *local_provider, flist_t *global) {
   MUTEX_LOCK(&global->mutex);
 
   if (__glibc_unlikely(slist_empty(&global->skip_head))) {
+    MUTEX_UNLOCK(&global->mutex); /* or other threads wait for it with their files locked, and these are not written back */
     HANDLE_ERROR("global->skip_list is empty");
   }
 
@@ -166,88 +224,92 @@ static int get_env(void) {
 
   libnvmmio_pid = getpid();
 
-  sprintf(logdir_path, DIR_PATH, pmem_path, libnvmmio_pid);
+  if (snprintf(logdir_path, sizeof(logdir_path), DIR_PATH, pmem_path, libnvmmio_pid) >= (int)sizeof(logdir_path)) {
+    HANDLE_ERROR("PMEM_PATH is too long");
+  }
   PRINT("logdir_path=%s", logdir_path);
   return mkdir(logdir_path, 0700);
 }
 
-static void __attribute__((destructor)) remove_logs(void) {
+bool has_own_logs(void) { return getpid() == (pid_t)libnvmmio_pid; }
+
+static void get_log_path(char path[1024], int i) {
+  sprintf(path, "%s/%s-%d.log", logdir_path, log_files[i].name, log_files[i].number);
+}
+
+/* Without opendir, which needs memory and a descriptor: there may be none, or this may be the handler of a signal. */
+void remove_logs(void) {
   char filename[1024];
-  DIR *dirptr = NULL;
-  struct dirent *file = NULL;
-  int s;
-  for (int i = 0; i < address_index; i++) {
-    PRINT("%s", address[i]);
-  }
   PRINT("write_size = %lu\n", write_size);
+#ifdef Profile
   /*
   printf("Write: the callnumber = %lld the run time = %lld the average is %lf\n", call_number[0], runtime_us[0], 1.0*runtime_us[0]/call_number[0]);
   printf("MMIO_Write: the callnumber = %lld the run time = %lld the average is %lf\n", call_number[1], runtime_us[1], 1.0*runtime_us[1]/call_number[1]);
   printf("Write page: the callnumber = %lld the run time = %lld the average is %lf\n", call_number[2], runtime_us[2], 1.0*runtime_us[2]/call_number[2]);
   printf("Write pmem: the callnumber = %lld the run time = %lld the average is %lf\n", call_number[3], runtime_us[3], 1.0*runtime_us[3]/call_number[3]);
   */
-  
-  dirptr = opendir(logdir_path);
-  if (__glibc_unlikely(dirptr == NULL)) {
-    HANDLE_ERROR("opendir");
-  }
+  printf("total_write_size = %lld total_flush_size = %llu total_fence_number = %lld\n", total_write_size, total_flush_size, total_fence_num);
+#endif
 
-  while ((file = readdir(dirptr)) != NULL) {
-    if (strcmp(file->d_name, ".") == 0 || strcmp(file->d_name, "..") == 0) {
-      continue;
-    }
-    sprintf(filename, "%s/%s", logdir_path, file->d_name);
-
-    s = unlink(filename);
-    if (__glibc_unlikely(s != 0)) {
-      HANDLE_ERROR("unlink");
-    }
+  for (int i = 0; i < nr_log_files; i++) {
+    get_log_path(filename, i);
+    unlink(filename);
   }
-  s = closedir(dirptr);
-  if (__glibc_unlikely(s != 0)) {
-    HANDLE_ERROR("unlink");
+  if (__glibc_unlikely(rmdir(logdir_path) != 0 && errno != ENOENT)) {
+    fprintf(stderr, "MGSP: the logs in %s could not be deleted: %s\n", logdir_path, strerror(errno));
   }
-
-  s = rmdir(logdir_path);
-  if (__glibc_unlikely(s != 0)) {
-    HANDLE_ERROR("rmdir");
-  }
-  
   PRINT("finished");
+}
+
+#ifndef MAP_SYNC /* in the headers since glibc 2.28 */
+#define MAP_SHARED_VALIDATE 0x03
+#define MAP_SYNC 0x80000
+#endif
+
+/*
+ * Maps a file. With MAP_SYNC what has been flushed is still there after a power failure, also where the file system has
+ * given the file new blocks. A file system without DAX refuses that. An ordinary mapping is enough to try MGSP there.
+ */
+static void *map_file(size_t len, int prot, int fd) {
+  static bool said = false;
+  void *addr = mmap(NULL, len, prot, MAP_SHARED_VALIDATE | MAP_SYNC | MAP_POPULATE, fd, 0);
+
+  if (addr == MAP_FAILED && errno == EOPNOTSUPP) {
+    if (!said)
+      fprintf(stderr, "MGSP: no DAX here, files are not safe from a power failure\n");
+    said = true;
+    addr = mmap(NULL, len, prot, MAP_SHARED | MAP_POPULATE, fd, 0);
+  }
+  return addr;
 }
 
 static void *mmap_logfile(const char *path, size_t len) {
   void *addr;
-  int fd, flags, s;
+  int fd, s;
 
-  if (path == NULL) {
-    fd = -1;
-    flags = MAP_ANONYMOUS | MAP_SHARED;
-  } else {
-    fd = posix.open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
-    if (__glibc_unlikely(fd == -1)) {
-      HANDLE_ERROR("open(%s)", path);
-    }
-    s = posix_fallocate(fd, 0, len);
-    if (__glibc_unlikely(s != 0)) {
-      HANDLE_ERROR("posix_fallocate, len=%lu, error = %d", len, s);
-    }
-    flags = MAP_SHARED | MAP_POPULATE;
+  fd = posix.open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+  if (__glibc_unlikely(fd == -1)) {
+    HANDLE_ERROR("open(%s)", path);
+  }
+  s = posix_fallocate(fd, 0, len);
+  if (__glibc_unlikely(s != 0)) {
+    HANDLE_ERROR("posix_fallocate, len=%lu, error = %d", len, s);
   }
 
-  addr = mmap(0, len, PROT_READ | PROT_WRITE, flags, fd, 0);
+  addr = map_file(len, PROT_READ | PROT_WRITE, fd);
   if (__glibc_unlikely(addr == MAP_FAILED)) {
     HANDLE_ERROR("mmap");
   }
 
   PRINT("file=%s, len=%s, addr=%p", path, get_readable_size(len), addr);
-  sprintf(address[address_index++],"file=%s, len=%lu, addr=%p\n", path, len, addr);
   return addr;
 }
 
 static void *alloc_pmem(char *name, int number, size_t size) {
   char filename[1024];
-  sprintf(filename, "%s/%s-%d.log", logdir_path, name, number);
+  log_files[nr_log_files].name = name;
+  log_files[nr_log_files].number = number;
+  get_log_path(filename, nr_log_files++);
   return mmap_logfile(filename, size);
 }
 
@@ -266,6 +328,7 @@ static void create_global_list(void *addr, size_t size, unsigned long count,
     PUSH_GLOBAL(obj, global);
   }
 
+  PRINT("i = %lu count = %lu", i, count);
   MUTEX_UNLOCK(&global->mutex);
 }
 
@@ -284,6 +347,7 @@ static void create_global_table_list(void) {
 
   count = NR_ALLOC_TABLES - (NR_ALLOC_TABLES % NR_NODE_FILL);
   table_size = sizeof(log_table_t);
+  PRINT("table size is %d\n", sizeof(log_table_t));
   mem_size = table_size * count;
 
   //addr = (void *)malloc(mem_size);
@@ -343,6 +407,7 @@ static void create_global_idx_list(void) {
   }
 
   size = count * sizeof(idx_entry_t);
+  PRINT("index size is %d\n", sizeof(idx_entry_t));
   addr = alloc_pmem("index", 0, size);
 
   global_idx_list = alloc_flist(NR_NODE_FILL);
@@ -362,8 +427,8 @@ static void init_mmio(void *obj) {
   mmio->start = NULL;
   mmio->end = NULL;
   mmio->ino = 0;
-  mmio->offset = 0;
-  mmio->policy = DEFAULT_POLICY;
+  mmio->old_end = 0;
+  mmio->writer = -1;
   mmio->policy_g = DEFAULT_RW_POLICY;
   mmio->policy_l = DEFAULT_LOCK_POLICY;
   mmio->radixlog.lgd = NULL;
@@ -381,6 +446,7 @@ static void create_global_mmio_list(void) {
   unsigned long count;
 
   mmio_size = sizeof(mmio_t);
+  PRINT("mmio size is %d\n", sizeof(mmio_t));
   count = NR_MMIOS - (NR_MMIOS % NR_MMIO_FILL);
   mem_size = mmio_size * count;
   addr = alloc_pmem("mmio", 0, mem_size);
@@ -415,35 +481,94 @@ static inline int get_prot(int flags) {
   return prot;
 }
 
-mmio_t *get_new_mmio(int fd, int flags, unsigned long ino,
-                     unsigned long fsize) {
-  mmio_t *mmio = NULL;
-  void *addr;
-  unsigned long len;
-  int s, prot;
-  POP_PROVIDER(mmio, mmio_t, local_mmio_provider, global_mmio_list);
-  if (fsize == 0) {
-    len = DEFAULT_MMAP_SIZE;
-    s = posix_fallocate(fd, 0, len);
-    if (__glibc_unlikely(s != 0)) {
-      HANDLE_ERROR("posix_fallocate");
-    }
-  } else {
-    len = fsize;
-  }
+/* A descriptor of our own, if FD may write to the file: the last one that the program closes may be for reading only. */
+static int own_descriptor(int fd) {
+  int own;
 
-  prot = get_prot(flags);
-  PRINT("flag = %d, prot = %d",flags, prot);
-  addr = mmap(NULL, len, prot, MAP_SHARED | MAP_POPULATE, fd, 0);           
-  PRINT("addr = %p len = %d",addr,len);
-  if (__glibc_unlikely(addr == MAP_FAILED)) {
-    HANDLE_ERROR("mmap");
+  if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)
+    return -1;
+  own = fcntl(fd, F_DUPFD_CLOEXEC, MAX_FD); /* where the program does not expect one, and which cannot be for MGSP */
+  return own >= 0 ? own : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+}
+
+/* The descriptor that may write to the file of MMIO, or FD if there is none, or if the program has closed it. */
+int descriptor_for_writing(mmio_t *mmio, int fd) {
+  struct stat statbuf;
+
+  if (mmio->writer >= 0 && kernel_fstat(mmio->writer, &statbuf) == 0 && statbuf.st_ino == mmio->ino && statbuf.st_dev == mmio->dev &&
+      (fcntl(mmio->writer, F_GETFL) & O_ACCMODE) == O_RDWR)
+    return mmio->writer;
+  return fd;
+}
+
+/*
+ * Another descriptor of the file has been opened. If it is the first that may write, the mapping must be made for that too.
+ * 0 or an error.
+ */
+int allow_writing(mmio_t *mmio, int fd) {
+  void *addr;
+  int s = 0;
+
+  if (mmio->writer >= 0 || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)
+    return 0;
+  bravo_write_lock(&mmio->rwlock);
+  addr = map_file(mmio->mmap_size, PROT_READ | PROT_WRITE, fd);
+  if (__glibc_likely(addr != MAP_FAILED)) {
+    munmap(mmio->start, mmio->mmap_size);
+    mmio->start = addr;
+    mmio->end = addr + mmio->mmap_size;
+    mmio->writer = own_descriptor(fd); /* there may be none left, but the mapping is right now */
+  } else {
+    s = errno;
   }
+  bravo_write_unlock(&mmio->rwlock);
+  return s;
+}
+
+/* How long a file can become: up to the limit of the process, and as far as the tables go */
+unsigned long get_max_length(void) {
+  struct rlimit limit;
+
+  if (getrlimit(RLIMIT_FSIZE, &limit) == 0 && limit.rlim_cur < TABLE_SIZE[LGD])
+    return limit.rlim_cur;
+  return TABLE_SIZE[LGD];
+}
+
+/* The MMIO for a file that has been opened, or NULL with the error in errno */
+mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize) {
+  mmio_t *mmio = NULL;
+  void *addr = MAP_FAILED;
+  unsigned long len = fsize;
+  int s = 0, prot;
+
+  if (fsize == 0) {
+    len = get_max_length();
+    if (len > DEFAULT_MMAP_SIZE)
+      len = DEFAULT_MMAP_SIZE;
+    s = len > 0 ? posix_fallocate(fd, 0, len) : EFBIG;
+  }
+  prot = get_prot(fcntl(fd, F_GETFL)); /* not what the program has asked for */
+  PRINT("prot = %d", prot);
+  if (s == 0) {
+    addr = map_file(len, prot, fd);
+    if (addr == MAP_FAILED)
+      s = errno;
+  }
+  PRINT("addr = %p len = %d",addr,len);
+  if (__glibc_unlikely(s != 0)) {
+    if (fsize == 0 && posix.ftruncate(fd, 0) != 0)
+      PRINT("ftruncate");
+    errno = s;
+    return NULL;
+  }
+  POP_PROVIDER(mmio, mmio_t, local_mmio_provider, global_mmio_list);
   init_radixlog(&mmio->radixlog, len);
   mmio->start = addr;
   mmio->end = addr + len;
+  mmio->mmap_size = len;
   mmio->fsize = fsize;
   mmio->ino = ino;
+  mmio->writer = own_descriptor(fd);
   mmio->bitmaplog.log = alloc_log_data(LOG_4K);
   Log* blog = (Log*)mmio->bitmaplog.log;
   for (int i = 0; i < BMAP_SIZE; i++)
@@ -451,35 +576,76 @@ mmio_t *get_new_mmio(int fd, int flags, unsigned long ino,
   return mmio;
 }
 
-void release_mmio(mmio_t *mmio, int flags, int fd) {
-  int s;
+/* Gives back a table with all that is below it, also the logs that no bit points to and the blocks behind the end of the file. */
+static void free_tables(log_table_t *table) {
+  for (unsigned long i = 0; i < PTRS_PER_TABLE; i++) {
+    if (table->entries[i] == NULL)
+      continue;
+    if (table->type > TABLE)
+      free_tables(table->entries[i]);
+    else
+      free_idx_entry(table->entries[i], LOG_4K); /* with its log */
+  }
+  if (table->log != NULL)
+    free_log_data(table->log, LARGER_SIZE);
+  free_log_table(table);
+}
+
+/*
+ * What is in the logs goes to the file, and the file gets its length. FD is one of its descriptors. After that INO is 0: the
+ * file does not need this MMIO any more.
+ */
+void write_back_mmio(mmio_t *mmio, int fd) {
+  struct stat statbuf;
+
+  _checkpoint_mmio(mmio);
+  /* A file that has its length already stays as it is, also its time. */
+  fd = descriptor_for_writing(mmio, fd);
+  if (kernel_fstat(fd, &statbuf) == 0 && statbuf.st_size != mmio->fsize && (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
+    if (__glibc_unlikely(posix.ftruncate(fd, mmio->fsize) != 0))
+      fprintf(stderr, "MGSP: a file could not be cut to %ld bytes: %s\n", (long)mmio->fsize, strerror(errno));
+    PRINT("resized the file size: %lu -> %lu", mmio->end - mmio->start,
+          mmio->fsize);
+  }
+  mmio->ino = 0;
+}
+
+/* Waits until no thread is in release_mmio, and none comes in any more. */
+void stop_releasing(void) {
+  for (int i = 0; i < 20000 && !RWLOCK_WRITE_TRYLOCK(&releasing); i++)
+    usleep(1000);
+}
+
+void release_mmio(mmio_t *mmio, int fd) {
+  int s, writer;
+
+  RWLOCK_READ_LOCK(&releasing);
+  writer = descriptor_for_writing(mmio, -1);
+  if (__glibc_likely(mmio->ino != 0)) /* or the program is ending, and finish_files has done it */
+    write_back_mmio(mmio, fd);
   s = munmap(mmio->start, mmio->end - mmio->start);
   if (__glibc_unlikely(s != 0)) {
     HANDLE_ERROR("munmap");
   }
   PRINT("unmapped memory-mapped file");
-
-  if ((flags & O_ACCMODE) > 0) {
-    s = posix.ftruncate(fd, mmio->fsize);
-    if (__glibc_unlikely(s != 0)) {
-      HANDLE_ERROR("ftruncate");
-    }
-    PRINT("resized the file size: %lu -> %lu", mmio->end - mmio->start,
-          mmio->fsize);
-  }
+  if (writer >= 0)
+    posix.close(writer);
   bravo_rwlock_destroy(&mmio->rwlock);
   free_log_data(mmio->bitmaplog.log,LOG_4K); 
+  free_tables(mmio->radixlog.lgd);
   init_mmio(mmio);
   PRINT("initial the mmio");
   PUSH_COLLECTOR(mmio, local_mmio_collector, global_mmio_list);
+  give_back(&local_mmio_collector, global_mmio_list); /* there are 1024 of them, and any number of threads */
+  RWLOCK_UNLOCK(&releasing);
 }
 
 log_table_t *alloc_log_table(table_type_t type) {
   log_table_t *table;
 
-  PRINT("table type: %lu", (unsigned long)type);
   POP_PROVIDER(table, log_table_t, local_table_provider, global_table_list);
   table->type = type;
+  PRINT("alloc table type: %lu table = %p", (unsigned long)type, table);
   return table;
 }
 
@@ -519,9 +685,27 @@ void free_idx_entry(idx_entry_t *entry, log_size_t log_size) {
   PUSH_COLLECTOR(entry, local_idx_collector, global_idx_list);
 }
 
+/* In a child, by the thread that has called fork: what is in its lists belongs to the parent, and no other thread goes on. */
+void forget_lists(void) {
+  memset(local_log_provider, 0, sizeof(local_log_provider));
+  memset(local_log_collector, 0, sizeof(local_log_collector));
+  local_idx_provider = local_idx_collector = NULL;
+  local_mmio_provider = local_mmio_collector = NULL;
+  local_table_provider = local_table_collector = NULL;
+  releasing = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
+}
+
+/* At the beginning, and again in a child of the process */
 void init_allocator(void) {
-  //int tmp = 
+  static bool has_key = false;
+
   get_env();
+  nr_log_files = 0;
+
+  if (__glibc_unlikely(!has_key && pthread_key_create(&local_lists, give_back_local_lists) != 0)) {
+    HANDLE_ERROR("pthread_key_create");
+  }
+  has_key = true;
 
   for (int i = 0; i < num_time; i++) {
     call_number[i] = 0;
