@@ -195,17 +195,17 @@ static __always_inline unsigned long __ffs(unsigned long word)
 
 static inline unsigned long find_first_bit_from_index(const unsigned long *addr, unsigned long size, unsigned long index)
 {
-	unsigned long *bitmap = malloc(sizeof(unsigned long) * (BITS_TO_LONGS(size)));
-	memcpy(bitmap,addr,sizeof(unsigned long) * (BITS_TO_LONGS(size)));
-	bitmap_clear(bitmap,0,index);
-	
-	unsigned long idx;
+	unsigned long idx = BIT_WORD(index), word;
 
-	for (idx = 0; idx * BITS_PER_LONG < size; idx++) {
-		if (bitmap[idx])
-			return (idx * BITS_PER_LONG + __ffs(bitmap[idx]) < size) ? idx * BITS_PER_LONG + __ffs(bitmap[idx]) : size;
+	if (index >= size)
+		return size;
+	word = addr[idx] & BITMAP_FIRST_WORD_MASK(index);
+	while (word == 0) {
+		if (++idx * BITS_PER_LONG >= size)
+			return size;
+		word = addr[idx];
 	}
-	return size;
+	return (idx * BITS_PER_LONG + __ffs(word) < size) ? idx * BITS_PER_LONG + __ffs(word) : size;
 }
 
 static inline unsigned long find_first_bit(const unsigned long *addr, unsigned long size)
