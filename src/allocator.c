@@ -84,7 +84,7 @@ flist_t *alloc_flist(unsigned long skip_unit) {
 
 inline fnode_t *get_fnode(void) {
   fnode_t *fnode;
-  fnode = (fnode_t *)malloc(sizeof(fnode));
+  fnode = (fnode_t *)malloc(sizeof(*fnode));
   if (__glibc_unlikely(fnode == NULL)) {
     HANDLE_ERROR("malloc");
   }
