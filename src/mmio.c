@@ -617,8 +617,26 @@ do {                                                                            
 } while(0) 
 
 
+/*
+ * The last part of a write that ends inside a line of 64 bytes: LEN bytes go to TO, and with them the rest of the line, which
+ * is in REST until now. AT_END: the file ends with this write, and the rest is zeros. What REST has there may be what has been
+ * cut off the file, and a log may have it from another file.
+ */
+static inline void write_end(void *to, const void *from, unsigned int len, const void *rest, unsigned int rest_len, bool at_end) {
+  if (at_end) {
+    char line[MIN_SIZE];
+
+    memcpy(line, from, len);
+    memset(line + len, 0, rest_len);
+    NTSTORE(to, line, len + rest_len);
+  } else {
+    NTSTORE(to, from, len);
+    NTSTORE(to + len, rest, rest_len);
+  }
+}
+
 #define WRITE_SMALL_SIZE(left_index,log_entry,left_offset,dst,dst_offset,log_,log_offset \
-        ,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back_)             \
+        ,src,src_offset,log_len,at_end,blog,boplog,blog_index,write_back_)               \
 do {                                                                                     \
   PRINT("WRITE_SMALL_SIZE\n");                                                          \
   if (test_bit(left_index,log_entry->bitmap)) {                                          \
@@ -626,31 +644,23 @@ do {                                                                            
       NTSTORE(dst + dst_offset - left_offset, log_ + log_offset - left_offset, left_offset);                     \
       PRINT("ntstore(%p, %p, %u)", dst + dst_offset - left_offset, log_ + log_offset - left_offset, left_offset);\
     }                                                                                    \
-    NTSTORE(dst + dst_offset, src + src_offset, log_len);                                \
+    if (right_offset)                                                                    \
+      write_end(dst + dst_offset, src + src_offset, log_len, log_ + log_offset + log_len, MIN_SIZE - right_offset, at_end); \
+    else                                                                                 \
+      NTSTORE(dst + dst_offset, src + src_offset, log_len);                              \
     PRINT("ntstore(%p, %p, %lu)", dst + dst_offset, src + src_offset, log_len);          \
-    last_len = (log_len + MIN_SIZE - right_offset) < last_len ?  (log_len + MIN_SIZE - right_offset) : last_len; \
-    if (right_offset && last_len > log_len) {                                            \
-      PRINT("ntstore(%p, %p, %lu)", dst + dst_offset + log_len, log_ + log_offset + log_len, last_len - log_len);\
-      NTSTORE(dst + dst_offset + log_len, log_ + log_offset + log_len, last_len - log_len);                      \
-      PRINT("ntstore(%p, %p, %lu)", dst + dst_offset + log_len, log_ + log_offset + log_len, last_len - log_len);\
-    }                                                                                    \
   } else {                                                                               \
     if (left_offset) {                                                                   \
       NTSTORE(log_ + log_offset - left_offset, dst + dst_offset - left_offset, left_offset);                     \
       if (write_back_) memcpy(dst + dst_offset - left_offset, log_ + log_offset - left_offset, left_offset);     \
       PRINT("ntstore(%p, %p, %u)", log_ + log_offset - left_offset, dst + dst_offset - left_offset, left_offset);\
     }                                                                                    \
-    NTSTORE(log_ + log_offset, src + src_offset, log_len);                               \
+    if (right_offset)                                                                    \
+      write_end(log_ + log_offset, src + src_offset, log_len, dst + dst_offset + log_len, MIN_SIZE - right_offset, at_end); \
+    else                                                                                 \
+      NTSTORE(log_ + log_offset, src + src_offset, log_len);                             \
     if (write_back_) memcpy(dst + dst_offset, src + src_offset, log_len);                \
     PRINT("ntstore(%p, %p, %lu)", log_ + log_offset, src, log_len);                      \
-    PRINT("last_len = %lu new_len = %lu",last_len, log_len + MIN_SIZE - right_offset);   \
-    last_len = ((log_len + MIN_SIZE - right_offset) < last_len) ?  (log_len + MIN_SIZE - right_offset) : last_len; \
-    PRINT("last_len = %lu log_len = %lu",last_len, log_len);                             \
-    if (right_offset && (last_len > log_len)) {                                          \
-      NTSTORE(log_ + log_offset + log_len, dst + dst_offset + log_len, last_len - log_len);                        \
-      if(write_back_) memcpy(dst + dst_offset + log_len, log_ + log_offset + log_len, last_len - log_len);         \
-      PRINT("ntstore(%p, %p, %lu)", log_ + log_offset + log_len, dst + dst_offset + log_len, last_len - log_len);  \
-    }                                                                                    \
   }                                                                                      \
   log_bitmap(blog,boplog,&blog_index,log_entry->bitmap,left_index,1);                    \
   left_index ++;                                                                         \
@@ -658,26 +668,18 @@ do {                                                                            
 } while(0)
 
 #define WRITE_RIGHT_BLOCK(right_index,log_entry,right_offset,dst,dst_offset,log_,log_offset \
-        ,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back_)                \
+        ,src,src_offset,log_len,at_end,blog,boplog,blog_index,write_back_)                  \
 do {                                                                                        \
   PRINT("WRITE_RIGHT_BLOCK");                                                               \
-  last_len = (log_len + MIN_SIZE - right_offset) < last_len ?  (log_len + MIN_SIZE - right_offset) : last_len; \
-  PRINT("last_len = %lu", last_len);                                                        \
   if (test_bit(right_index,log_entry->bitmap)) {                                            \
-    NTSTORE(dst + dst_offset + log_len - right_offset, src + log_len - right_offset, right_offset);  \
+    write_end(dst + dst_offset + log_len - right_offset, src + log_len - right_offset, right_offset, \
+              log_ + log_offset + log_len, MIN_SIZE - right_offset, at_end);                \
     PRINT("right block: ntstore(%p, %p, %d)", dst + dst_offset + log_len - right_offset, src + log_len - right_offset, right_offset); \
-    if (last_len > log_len) {                                                               \
-      NTSTORE(dst + dst_offset + log_len, log_ + log_offset + log_len, last_len - log_len); \
-      PRINT("right block: ntstore(%p, %p, %ld)", dst + dst_offset + log_len, log_ + log_offset + log_len, last_len - log_len); \
-    }                                                                                       \
   } else {                                                                                  \
-    NTSTORE(log_ + log_offset + log_len - right_offset, src + log_len - right_offset, right_offset); \
+    write_end(log_ + log_offset + log_len - right_offset, src + log_len - right_offset, right_offset, \
+              dst + dst_offset + log_len, MIN_SIZE - right_offset, at_end);                 \
     if (write_back_) {memcpy(dst + dst_offset + log_len - right_offset, src + log_len - right_offset, right_offset);}\
     PRINT("right block log: ntstore(%p, %p, %d)", log_ + log_offset + log_len - right_offset,  src + log_len - right_offset, right_offset); \
-    if (last_len > log_len) {                                                               \
-      NTSTORE(log_ + log_offset + log_len, dst + dst_offset + log_len, last_len - log_len); \
-      PRINT("right block log : ntstore(%p, %p, %ld)", log_ + log_offset + log_len, dst + dst_offset + log_len,  last_len - log_len);  \
-    }                                                                                       \
   }                                                                                         \
   log_bitmap(blog,boplog,&blog_index,log_entry->bitmap,right_index,1);                      \
   right_index --;                                                                           \
@@ -685,7 +687,7 @@ do {                                                                            
 } while(0)
 
 #define WRITE_LEFT_BLOCK(left_index,log_entry,left_offset,dst,dst_offset,log_,log_offset   \
-        ,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back_)               \
+        ,src,src_offset,log_len,blog,boplog,blog_index,write_back_)                        \
 do {                                                                                       \
   PRINT("WRITE_LEFT_BLOCK len = %d\n", MIN_SIZE - left_offset);                           \
   if (test_bit(left_index,log_entry->bitmap)) {                                            \
@@ -711,7 +713,7 @@ do {                                                                            
 } while (0)
 
 #define WRITE_MIDDLE_BLOCK(left_index,next,log_entry,right_index,dst,dst_off_,log_,log_offset \
-        ,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back_)               \
+        ,src,src_offset,log_len,blog,boplog,blog_index,write_back_)                        \
 do {                                                                                       \
   PRINT("WRITE_MIDDLE_BLOCK");                                                             \
   int length;                                                                              \
@@ -765,7 +767,7 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   log_table_t *table, *subtree = NULL;  
   log_table_t *prev_table = mmio->radixlog.prev_table;
   bool large_size = false;
-  unsigned long last_len = 0, log_offset = 0, log_len = 0, index = 0;
+  unsigned long log_offset = 0, log_len = 0, index = 0;
   log_size_t log_size;
 
   bool fgl = (mmio->policy_l == FINELOCK);
@@ -801,7 +803,6 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   while (len > ret) {   
     unsigned long dst_off = dst_offset;
     table = subtree;
-    last_len = mmio->fsize > off ? (unsigned long)(mmio->fsize - off) : 0;
     while (table->type >= TABLE) {
       log_size = TABLE_SIZE[NEXT_TABLE_TYPE(table->type)];
       log_offset = off & (log_size - 1);
@@ -817,7 +818,7 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
       table = get_table_entry(table,index);
     }
     PRINT("table = %p",table);
-    PRINT("index = %lu, table->type = %d log_len = %lu last_len = %lu", index, table->type, log_len, last_len);
+    PRINT("index = %lu, table->type = %d log_len = %lu", index, table->type, log_len);
     if (table->type > LMD)
       HANDLE_ERROR("Larger Write!");
     if (table->type > TABLE) {    
@@ -841,6 +842,8 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
         if (fgl) {
           SET_FULLLOCK(&(table->lock[index]));
         }
+        /* asked for with the block locked: another thread that has written behind this has made the file longer before */
+        bool at_end = mmio->fsize <= off + (off_t)log_len;
         log_lock(boplog,&blog_index,log_entry,-1);
         boplog[blog_index].table = table; 
         boplog[blog_index].index = index;  
@@ -870,20 +873,20 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
         PRINT("log_offset = %lu, log_len = %lu", log_offset, log_len); 
         PRINT("left_index = %d, left_offset = %d, right_index = %d, right_offset = %d", left_index, left_offset, right_index, right_offset); 
         if (left_index == right_index) {
-          WRITE_SMALL_SIZE(left_index,log_entry,left_offset,dst,dst_off,log_,log_offset,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back);
+          WRITE_SMALL_SIZE(left_index,log_entry,left_offset,dst,dst_off,log_,log_offset,src,src_offset,log_len,at_end,blog,boplog,blog_index,write_back);
         } else {
           if (right_offset) {
-            WRITE_RIGHT_BLOCK(right_index,log_entry,right_offset,dst,dst_off,log_,log_offset,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back); 
+            WRITE_RIGHT_BLOCK(right_index,log_entry,right_offset,dst,dst_off,log_,log_offset,src,src_offset,log_len,at_end,blog,boplog,blog_index,write_back); 
           }
           if (left_offset) {
-            WRITE_LEFT_BLOCK(left_index,log_entry,left_offset,dst,dst_off,log_,log_offset,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back); 
+            WRITE_LEFT_BLOCK(left_index,log_entry,left_offset,dst,dst_off,log_,log_offset,src,src_offset,log_len,blog,boplog,blog_index,write_back); 
           }
         }
         /*Deal with the middle blocks*/
         PRINT("left_index = %d, right_index = %d", left_index, right_index); 
         int next;      
         while (left_index <= right_index) {
-          WRITE_MIDDLE_BLOCK(left_index,next,log_entry,right_index,dst,dst_off,log_,log_offset,src,src_offset,log_len,last_len,blog,boplog,blog_index,write_back);
+          WRITE_MIDDLE_BLOCK(left_index,next,log_entry,right_index,dst,dst_off,log_,log_offset,src,src_offset,log_len,blog,boplog,blog_index,write_back);
           left_index = next;
         }
         PRINT("table = %p bitmap = %lu bitmap_valid = %lu",table, table->bitmap[0], table->bitmap_valid[0]);
@@ -922,10 +925,12 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   
   FENCE();
   PRINT("mfence");
-  if (mmio->fsize < offset + ret) {
-    mmio->fsize = offset + ret;
-    PRINT("update mmio->fsize=%lu ret = %lu", mmio->fsize,ret);
-  }
+  /* Other threads may make the file longer at the same time: the greatest length counts. */
+  for (off_t old = mmio->fsize; old < offset + ret; old = mmio->fsize)
+    if (__sync_bool_compare_and_swap(&mmio->fsize, old, offset + ret)) {
+      PRINT("update mmio->fsize=%lu ret = %lu", offset + ret,ret);
+      break;
+    }
   
   PRINT("blog_index = %d\n",blog_index); 
   
