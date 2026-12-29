@@ -117,7 +117,7 @@ static int grow(mmio_t *mmio, int fd, unsigned long end) {
   if (new_len > TABLE_SIZE[LGD])
     new_len = TABLE_SIZE[LGD];
 
-  s = posix_fallocate(fd, 0, new_len);
+  s = posix_fallocate(descriptor_for_writing(mmio, fd), 0, new_len);
   if (__glibc_unlikely(s != 0))
     return s;
   mmio->start = mremap(mmio->start, current_len, new_len, MREMAP_MAYMOVE);

@@ -15,7 +15,6 @@ extern size_t total_flush_size;
 extern size_t total_fence_num;
 #endif
 
-typedef enum { UNDO, REDO } policy_t;
 typedef enum { READOPT, WRITEOPT } policy_g_t;
 typedef enum { FILELOCK, FINELOCK } policy_l_t;
 
@@ -27,7 +26,7 @@ typedef struct mmio_struct {
   unsigned long ino;
   off_t old_end; /* between fsize and this there may be old contents, behind it are zeros */
   unsigned long dev;
-  policy_t policy;
+  int writer; /* a descriptor of our own that may write to the file, or -1 */
   policy_g_t policy_g;
   policy_l_t policy_l;
   radix_root_t radixlog;

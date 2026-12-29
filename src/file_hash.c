@@ -52,6 +52,7 @@ mmio_t *get_mmio_hash(int fd, unsigned long dev, unsigned long ino, bool empty) 
       mmio = (mmio_t *)hnode->ptr;
       if (ino == mmio->ino && dev == mmio->dev) {
         mmio->ref++;
+        allow_writing(mmio, fd);
         set_lock_policy(mmio, FINELOCK);
         if (empty)
           mmio_truncate(mmio, fd, 0);

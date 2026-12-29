@@ -28,6 +28,8 @@ void forget_lists(void);
 bool has_own_logs(void);
 
 mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize);
+int descriptor_for_writing(mmio_t *mmio, int fd);
+void allow_writing(mmio_t *mmio, int fd);
 void write_back_mmio(mmio_t *mmio, int fd);
 void release_mmio(mmio_t *mmio, int fd);
 

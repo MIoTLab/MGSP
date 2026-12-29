@@ -440,7 +440,7 @@ static void init_mmio(void *obj) {
   mmio->end = NULL;
   mmio->ino = 0;
   mmio->old_end = 0;
-  mmio->policy = DEFAULT_POLICY;
+  mmio->writer = -1;
   mmio->policy_g = DEFAULT_RW_POLICY;
   mmio->policy_l = DEFAULT_LOCK_POLICY;
   mmio->radixlog.lgd = NULL;
@@ -493,6 +493,43 @@ static inline int get_prot(int flags) {
   return prot;
 }
 
+/* A descriptor of our own, if FD may write to the file: the last one that the program closes may be for reading only. */
+static int own_descriptor(int fd) {
+  int own;
+
+  if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)
+    return -1;
+  own = fcntl(fd, F_DUPFD_CLOEXEC, MAX_FD); /* where the program does not expect one, and which cannot be for MGSP */
+  return own >= 0 ? own : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+}
+
+/* The descriptor that may write to the file of MMIO, or FD if there is none, or if the program has closed it. */
+int descriptor_for_writing(mmio_t *mmio, int fd) {
+  struct stat statbuf;
+
+  if (mmio->writer >= 0 && kernel_fstat(mmio->writer, &statbuf) == 0 && statbuf.st_ino == mmio->ino && statbuf.st_dev == mmio->dev &&
+      (fcntl(mmio->writer, F_GETFL) & O_ACCMODE) == O_RDWR)
+    return mmio->writer;
+  return fd;
+}
+
+/* Another descriptor of the file has been opened. If it is the first that may write, the mapping must be made for that too. */
+void allow_writing(mmio_t *mmio, int fd) {
+  void *addr;
+
+  if (mmio->writer >= 0 || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)
+    return;
+  bravo_write_lock(&mmio->rwlock);
+  addr = map_file(mmio->mmap_size, PROT_READ | PROT_WRITE, fd);
+  if (__glibc_unlikely(addr == MAP_FAILED || munmap(mmio->start, mmio->mmap_size) != 0)) {
+    HANDLE_ERROR("mmap");
+  }
+  mmio->start = addr;
+  mmio->end = addr + mmio->mmap_size;
+  mmio->writer = own_descriptor(fd); /* there may be none left, but the mapping is right now */
+  bravo_write_unlock(&mmio->rwlock);
+}
+
 mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize) {
   mmio_t *mmio = NULL;
   void *addr;
@@ -522,6 +559,7 @@ mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize) {
   mmio->mmap_size = len;
   mmio->fsize = fsize;
   mmio->ino = ino;
+  mmio->writer = own_descriptor(fd);
   mmio->bitmaplog.log = alloc_log_data(LOG_4K);
   Log* blog = (Log*)mmio->bitmaplog.log;
   for (int i = 0; i < BMAP_SIZE; i++)
@@ -555,6 +593,7 @@ void write_back_mmio(mmio_t *mmio, int fd) {
   }
   PRINT("unmapped memory-mapped file");
 
+  fd = descriptor_for_writing(mmio, fd);
   if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
     s = posix.ftruncate(fd, mmio->fsize);
     if (__glibc_unlikely(s != 0)) {
@@ -567,6 +606,8 @@ void write_back_mmio(mmio_t *mmio, int fd) {
 
 void release_mmio(mmio_t *mmio, int fd) {
   write_back_mmio(mmio, fd);
+  if (descriptor_for_writing(mmio, -1) >= 0)
+    posix.close(mmio->writer);
   bravo_rwlock_destroy(&mmio->rwlock);
   free_log_data(mmio->bitmaplog.log,LOG_4K); 
   free_tables(mmio->radixlog.lgd);
