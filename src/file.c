@@ -32,14 +32,7 @@ static int libnvmmio_open(int fd, int flags, int mode) {
   mmio_t *mmio;
   unsigned long ino;
   int s;
-  if (__glibc_unlikely(posix.__fxstat == NULL)) {
-    posix.__fxstat = dlsym(RTLD_NEXT, "__fxstat");
-    if (__glibc_unlikely(posix.__fxstat == NULL)) {
-      HANDLE_ERROR("dlsym(__fxstat)");
-    }
-  }
-
-  s = posix.__fxstat(_STAT_VER, fd, &statbuf);
+  s = kernel_fstat(fd, &statbuf);
   if (__glibc_unlikely(s != 0)) {
     HANDLE_ERROR("fstat");
   }
@@ -139,21 +132,6 @@ void init_fops(void) {
   posix.ftruncate64 = dlsym(RTLD_NEXT, "ftruncate64");
   if (__glibc_unlikely(posix.ftruncate64 == NULL)) {
     HANDLE_ERROR("dlsym(ftruncate64)");
-  }
-
-  posix.stat = dlsym(RTLD_NEXT, "__xstat64");
-  if (__glibc_unlikely(posix.stat == NULL)) {
-    HANDLE_ERROR("dlsym(stat)");
-  }
-
-  posix.__fxstat = dlsym(RTLD_NEXT, "__fxstat");
-  if (__glibc_unlikely(posix.__fxstat == NULL)) {
-    HANDLE_ERROR("dlsym(__fxstat)");
-  }
-
-  posix.__fxstat64 = dlsym(RTLD_NEXT, "__fxstat64");
-  if (__glibc_unlikely(posix.__fxstat64 == NULL)) {
-    HANDLE_ERROR("dlsym(__fxstat64)");
   }
 
   posix.close = dlsym(RTLD_NEXT, "close");
@@ -602,59 +580,41 @@ int ftruncate64(int fd, off_t length) {
   return ret;
 }
 
-int stat(const char *pathname, struct stat *statbuf) {
-  if (__glibc_unlikely(posix.stat == NULL)) {
-    posix.stat = dlsym(RTLD_NEXT, "__xstat64");
-    if (__glibc_unlikely(posix.stat == NULL)) {
-      HANDLE_ERROR("dlsym(stat)");
-    }
-  }
-
-  return posix.stat(pathname, statbuf);
-}
-
-int __fxstat(int var, int fd, struct stat *statbuf) {
-  PRINT("call fstat\n");
-
-  if (__glibc_unlikely(posix.__fxstat == NULL)) {
+/* What the kernel says about a file. fstat is a function of glibc since 2.33, and before that a call of __fxstat in the headers. */
+int kernel_fstat(int fd, struct stat *statbuf) {
+  if (__glibc_unlikely(posix.fstat == NULL && posix.__fxstat == NULL)) {
+    posix.fstat = dlsym(RTLD_NEXT, "fstat");
     posix.__fxstat = dlsym(RTLD_NEXT, "__fxstat");
-    if (__glibc_unlikely(posix.__fxstat == NULL)) {
-      HANDLE_ERROR("dlsym(__fxstat)");
+    if (posix.fstat == NULL && posix.__fxstat == NULL) {
+      HANDLE_ERROR("dlsym(fstat)");
     }
   }
-  int ret = posix.__fxstat(var, fd, statbuf);
-  // modify the file size of statbuf
-  PRINT("file size = %lu\n",statbuf->st_size);
+  return posix.fstat != NULL ? posix.fstat(fd, statbuf) : posix.__fxstat(1, fd, statbuf);
+}
+
+/* The same, but a file of MGSP has the length that the program has given it */
+int fstat(int fd, struct stat *statbuf) {
+  int ret = kernel_fstat(fd, statbuf);
   file_t *file = get_file(fd);
-  if (file != NULL) {
+  if (ret == 0 && file != NULL) {
     MUTEX_LOCK(&file->mutex);
     statbuf->st_size = file->mmio->fsize;
     MUTEX_UNLOCK(&file->mutex);
   }
-  PRINT("file size = %lu\n",statbuf->st_size);
   return ret;
 }
 
-int __fxstat64(int var, int fd, struct stat64 *statbuf) {
-  PRINT("call fstat64\n");
+/* On 64-bit machines both structures are the same. */
+int fstat64(int fd, struct stat64 *statbuf) { return fstat(fd, (struct stat *)statbuf); }
 
-  if (__glibc_unlikely(posix.__fxstat64 == NULL)) {
-    posix.__fxstat64 = dlsym(RTLD_NEXT, "__fxstat64");
-    if (__glibc_unlikely(posix.__fxstat64 == NULL)) {
-      HANDLE_ERROR("dlsym(__fxstat64)");
-    }
-  }
-  int ret = posix.__fxstat64(var, fd, statbuf);
-  // modify the file size of statbuf
-  PRINT("fd = %d file size = %lu\n",fd, statbuf->st_size);
-  file_t *file = get_file(fd);
-  if (file != NULL) {
-    MUTEX_LOCK(&file->mutex);
-    statbuf->st_size = file->mmio->fsize;
-    MUTEX_UNLOCK(&file->mutex);
-  }
-  PRINT("fd =  %d file size = %lu\n",fd, statbuf->st_size);
-  return ret;
+int __fxstat(int ver, int fd, struct stat *statbuf) {
+  (void)ver;
+  return fstat(fd, statbuf);
+}
+
+int __fxstat64(int ver, int fd, struct stat64 *statbuf) {
+  (void)ver;
+  return fstat(fd, (struct stat *)statbuf);
 }
 
 int close(int fd) {

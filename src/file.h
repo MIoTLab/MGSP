@@ -21,6 +21,7 @@ typedef struct file_struct {
   pthread_mutex_t mutex;
 } file_t;
 
+int kernel_fstat(int fd, struct stat *statbuf);
 void finish_files(void);
 
 struct fops_struct {
@@ -38,10 +39,8 @@ struct fops_struct {
   int (*truncate)(const char *path, off_t length);
   int (*ftruncate)(int fd, off_t length);
   int (*ftruncate64)(int fd, off_t length);
-  int (*stat)(const char *pathname, struct stat *statbuf);
+  int (*fstat)(int fd, struct stat *statbuf);
   int (*__fxstat)(int ver, int fd, struct stat *statbuf);
-  int (*__fxstat64)(int ver, int fd, struct stat64 *statbuf);
-  int (*lstat)(const char *pathname, struct stat *statbuf);
   int (*close)(int fd);
 };
 

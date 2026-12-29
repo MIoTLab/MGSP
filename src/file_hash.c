@@ -66,7 +66,7 @@ mmio_t *get_mmio_hash(int fd, unsigned long dev, unsigned long ino, bool empty) 
   if (__glibc_unlikely(empty && posix.ftruncate(fd, 0) != 0)) {
     HANDLE_ERROR("ftruncate");
   }
-  if (__glibc_unlikely(posix.__fxstat(_STAT_VER, fd, &statbuf) != 0)) {
+  if (__glibc_unlikely(kernel_fstat(fd, &statbuf) != 0)) {
     HANDLE_ERROR("fstat");
   }
   mmio = get_new_mmio(fd, ino, statbuf.st_size);
