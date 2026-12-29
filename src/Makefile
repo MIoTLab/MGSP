@@ -17,8 +17,8 @@ OBJECTS = $(patsubst %.c, %.o, $(wildcard *.c))
 
 all : $(TARGET)
 
-$(TARGET) : $(OBJECTS)
-	$(CC) -shared -o $@ $^ $(LDFLAGS)
+$(TARGET) : $(OBJECTS) mgsp.map
+	$(CC) -shared -Wl,--version-script=mgsp.map -o $@ $(OBJECTS) $(LDFLAGS)
 
 clean :
 	$(RM) $(OBJECTS) $(TARGET)
