@@ -289,9 +289,7 @@ ssize_t pread64(int fd, void *buf, size_t count, off_t pos) {
   if (__glibc_likely(file != NULL)) {
     MUTEX_LOCK(&file->mutex);
     PRINT("pread64 fd=%d, pos = %lu, len=%lu\n", fd, pos,count);
-    memcpy(buf, file->mmio->start + pos, count);
-    ret = count;
-    // ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
+    ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
     MUTEX_UNLOCK(&file->mutex);
 
     return ret;
