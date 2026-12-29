@@ -93,6 +93,7 @@ ssize_t mmio_append(mmio_t *mmio, int fd, off_t *offset, const void *buf, off_t 
 
 int mmio_truncate(mmio_t *mmio, int fd, off_t length);
 void set_lock_policy(mmio_t *mmio, policy_l_t policy);
+void forget_tables(void);
 
 void create_checkpoint_thread(mmio_t *mmio);
 void dfs_bitmap(log_table_t* table, void* dst, void* end);

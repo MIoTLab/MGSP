@@ -24,6 +24,29 @@ file_t *fd_table[MAX_FD] = {
 };
 
 volatile bool initialized = false;
+static bool is_child = false; /* made by fork, and has not opened a file for MGSP yet */
+static pthread_mutex_t first_open = PTHREAD_MUTEX_INITIALIZER; /* in a child */
+
+/* Runs in a child after fork. It has the descriptors, but the files and their logs are its parent's: here they belong to the kernel. */
+static void forget_parent(void) {
+  memset(fd_table, 0, sizeof(fd_table));
+  /* There is only this thread now, and what others were just doing in the parent does not go on here. */
+  first_open = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+  forget_lists();
+  forget_tables();
+  is_child = true;
+}
+
+/* A child that opens a file needs logs of its own, for it has a copy of the lists and would take the same logs as its parent. */
+static void begin_again(void) {
+  MUTEX_LOCK(&first_open);
+  if (is_child) {
+    init_allocator();
+    init_file_hash();
+    is_child = false;
+  }
+  MUTEX_UNLOCK(&first_open);
+}
 
 /* 0, or the error with which open has to fail */
 static int libnvmmio_open(int fd, int flags, int mode) {
@@ -32,6 +55,9 @@ static int libnvmmio_open(int fd, int flags, int mode) {
   mmio_t *mmio;
   unsigned long ino;
   int s;
+  if (__glibc_unlikely(is_child))
+    begin_again();
+
   s = kernel_fstat(fd, &statbuf);
   if (__glibc_unlikely(s != 0)) {
     HANDLE_ERROR("fstat");
@@ -658,7 +684,7 @@ int close(int fd) {
 
   PRINT("tid = %d close fd = %d", gettid(),fd);
   file = get_file(fd);
-  if (file != NULL) {
+  if (file != NULL && has_own_logs()) { /* a child made with vfork has the memory of its parent, and closes only its descriptor */
     PRINT("close fd = %d", fd);
     MUTEX_LOCK(&file->mutex);
     delete_mmio_hash(fd, file);
@@ -723,6 +749,9 @@ static void init_libnvmmio(void) {
   init_fops();
   init_allocator();
   init_file_hash();
+  if (__glibc_unlikely(pthread_atfork(NULL, NULL, forget_parent) != 0)) {
+    HANDLE_ERROR("pthread_atfork");
+  }
 }
 
 void __attribute__((constructor)) load_libnvmmio(void) {

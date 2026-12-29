@@ -24,6 +24,8 @@ typedef struct freelist_struct {
 } flist_t;
 
 void init_allocator(void);
+void forget_lists(void);
+bool has_own_logs(void);
 
 mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize);
 void write_back_mmio(mmio_t *mmio, int fd);

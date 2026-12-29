@@ -226,12 +226,14 @@ static int get_env(void) {
   return mkdir(logdir_path, 0700);
 }
 
+bool has_own_logs(void) { return getpid() == (pid_t)libnvmmio_pid; }
+
 static void __attribute__((destructor)) remove_logs(void) {
   char filename[1024];
   DIR *dirptr = NULL;
   struct dirent *file = NULL;
   int s;
-  if (getpid() != (pid_t)libnvmmio_pid)
+  if (!has_own_logs())
     return; /* a child: the files and the logs are its parent's */
   finish_files();
   PRINT("write_size = %lu\n", write_size);
@@ -618,13 +620,25 @@ void free_idx_entry(idx_entry_t *entry, log_size_t log_size) {
   PUSH_COLLECTOR(entry, local_idx_collector, global_idx_list);
 }
 
+/* In a child, by the thread that has called fork: what is in its lists belongs to the parent. */
+void forget_lists(void) {
+  memset(local_log_provider, 0, sizeof(local_log_provider));
+  memset(local_log_collector, 0, sizeof(local_log_collector));
+  local_idx_provider = local_idx_collector = NULL;
+  local_mmio_provider = local_mmio_collector = NULL;
+  local_table_provider = local_table_collector = NULL;
+}
+
+/* At the beginning, and again in a child of the process */
 void init_allocator(void) {
-  //int tmp = 
+  static bool has_key = false;
+
   get_env();
 
-  if (__glibc_unlikely(pthread_key_create(&local_lists, give_back_local_lists) != 0)) {
+  if (__glibc_unlikely(!has_key && pthread_key_create(&local_lists, give_back_local_lists) != 0)) {
     HANDLE_ERROR("pthread_key_create");
   }
+  has_key = true;
 
   for (int i = 0; i < num_time; i++) {
     call_number[i] = 0;

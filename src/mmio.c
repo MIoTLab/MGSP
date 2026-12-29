@@ -529,13 +529,16 @@ static inline bool lock_table(log_table_t* table, unsigned long index, lock_type
   return true;
 }
 
+static int busy = 0; /* a thread is taking a table into use */
+
+/* In a child after fork. The thread may be one that it does not have. */
+void forget_tables(void) { busy = 0; }
+
 /*
  * Takes a table into use. As long as the bit in its parent is not set nothing in it counts. The first thread that comes
  * empties the table and sets the bit, and the others wait for that.
  */
 static inline void use_table(log_table_t *parent, unsigned long index) {
-  static int busy;
-
   if (__atomic_load_n(&parent->bitmap[0], __ATOMIC_ACQUIRE) >> index & 1)
     return;
   while (__sync_lock_test_and_set(&busy, 1))
