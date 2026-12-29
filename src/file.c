@@ -57,9 +57,9 @@ static void libnvmmio_open(int fd, int flags, int mode) {
     FLUSH(mmio,sizeof(mmio_t));
     FENCE();
   }
-  // if (mmio->ref > 1) {
-  //   mmio->policy_l = FINELOCK;
-  // }
+  if (mmio->ref > 1) {
+    mmio->policy_l = FINELOCK;
+  }
   PRINT("fd = %d mmio->fsize = %d",fd, mmio->fsize);
   file = (file_t *)malloc(sizeof(file_t));
   if (__glibc_unlikely(file == NULL)) {
