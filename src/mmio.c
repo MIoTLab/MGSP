@@ -768,28 +768,31 @@ do {                                                                            
   PRINT("WRITE_MIDDLE_BLOCK len = %d\n", length * MIN_SIZE);                               \
 } while (0)
 
-static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid) {
+/* ALONE: the thread has the reader-writer lock for writing already, and keeps it. */
+static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid, bool alone) {
   PRINT("tid = %d\n", tid);
   PRINT("mmio=%p, offset=%ld, buf=%p, len=%ld\n", mmio, offset, buf, len); 
   /*
    * Acquire the reader-locks of the mmio.
    */
-  bravo_read_lock(&mmio->rwlock);
+  if (__glibc_likely(!alone))
+    bravo_read_lock(&mmio->rwlock);
   PRINT("mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld", mmio,mmio->end,mmio->start+offset+len,offset,len);
   // printf("mmio = %p mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld\n", &mmio->lock, mmio->start,mmio->end,mmio->start+offset+len,offset,len);
   if (__glibc_unlikely(check_expend(mmio, offset, len))) {
     PRINT("mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld", mmio->start,mmio->end,mmio->start+offset+len,offset,len);
     // printf("mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld", mmio->start,mmio->end,mmio->start+offset+len,offset,len);
-    int s = expend_mmio(mmio, fd, offset, len);
+    int s = alone ? grow(mmio, fd, offset + len) : expend_mmio(mmio, fd, offset, len);
     if (__glibc_unlikely(s != 0)) {
-      bravo_read_unlock(&mmio->rwlock);
+      if (!alone)
+        bravo_read_unlock(&mmio->rwlock);
       errno = s;
       return -1;
     }
     PRINT("mmio = %p mmio->start = %p mmio->end = %p", mmio, mmio->start, mmio->end);
     PRINT("mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld", mmio->start,mmio->end,mmio->start+offset+len,offset,len);
   }
-  while (__glibc_unlikely(has_old_end(mmio, offset))) { /* the write leaves a hole behind the end of the file */
+  while (__glibc_unlikely(has_old_end(mmio, offset))) { /* the write leaves a hole behind the end of the file, so not ALONE */
     bravo_read_unlock(&mmio->rwlock);
     bravo_write_lock(&mmio->rwlock);
     if (has_old_end(mmio, offset))
@@ -1027,7 +1030,8 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
     mmio->policy_g = WRITEOPT;
     PRINT("change to write opt");
   }
-  bravo_read_unlock(&mmio->rwlock);
+  if (__glibc_likely(!alone))
+    bravo_read_unlock(&mmio->rwlock);
   return (ssize_t)ret;
 }
 
@@ -1047,12 +1051,11 @@ static inline off_t part_for_one_entry(off_t offset, off_t len) {
   return (offset / size + whole) * size - offset;
 }
 
-/* A write of up to 1.75 MB is always atomic. A longer one may take several entries, and then each of its parts is. */
-ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid) {
+static ssize_t write_parts(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid, bool alone) {
   off_t ret = 0;
 
   while (len > ret) {
-    ssize_t written = write_part(mmio, fd, offset + ret, buf + ret, part_for_one_entry(offset + ret, len - ret), tid);
+    ssize_t written = write_part(mmio, fd, offset + ret, buf + ret, part_for_one_entry(offset + ret, len - ret), tid, alone);
 
     if (written < 0)
       return ret > 0 ? ret : -1;
@@ -1061,15 +1064,24 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   return ret;
 }
 
-/* Writes at the end of the file, wherever that is now, and says in *OFFSET where that was. */
+/* A write of up to 1.75 MB is always atomic. A longer one may take several entries, and then each of its parts is. */
+ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid) {
+  return write_parts(mmio, fd, offset, buf, len, tid, false);
+}
+
+/*
+ * Writes at the end of the file, wherever that is now, and says in *OFFSET where that was. Nobody else may use the file
+ * meanwhile: another write there would be lost, and a file that becomes shorter would get a hole.
+ */
 ssize_t mmio_append(mmio_t *mmio, int fd, off_t *offset, const void *buf, off_t len, unsigned long tid) {
-  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER; /* two at the same place would lose one */
   ssize_t ret;
 
-  MUTEX_LOCK(&mutex);
+  if (len == 0)
+    return 0;
+  bravo_write_lock(&mmio->rwlock);
   *offset = mmio->fsize;
-  ret = mmio_write_mgl(mmio, fd, *offset, buf, len, tid);
-  MUTEX_UNLOCK(&mutex);
+  ret = write_parts(mmio, fd, *offset, buf, len, tid, true);
+  bravo_write_unlock(&mmio->rwlock);
   return ret;
 }
 
