@@ -104,7 +104,6 @@ void delete_mmio_hash(int fd, file_t *file) {
       if (mmio == file->mmio) {
         mmio->ref--;
         if (mmio->ref <= 0) {
-          _checkpoint_mmio(mmio);
           list_del(&hnode->list);
           free(hnode);
           release_mmio(mmio, fd);

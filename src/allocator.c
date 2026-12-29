@@ -231,6 +231,9 @@ static void __attribute__((destructor)) remove_logs(void) {
   DIR *dirptr = NULL;
   struct dirent *file = NULL;
   int s;
+  if (getpid() != (pid_t)libnvmmio_pid)
+    return; /* a child: the files and the logs are its parent's */
+  finish_files();
   for (int i = 0; i < address_index; i++) {
     PRINT("%s", address[i]);
   }
@@ -543,8 +546,11 @@ static void free_tables(log_table_t *table) {
   free_log_table(table);
 }
 
-void release_mmio(mmio_t *mmio, int fd) {
+/* What is in the logs goes to the file, and the file gets its length. FD is one of its descriptors. */
+void write_back_mmio(mmio_t *mmio, int fd) {
   int s;
+
+  _checkpoint_mmio(mmio);
   s = munmap(mmio->start, mmio->end - mmio->start);
   if (__glibc_unlikely(s != 0)) {
     HANDLE_ERROR("munmap");
@@ -559,6 +565,10 @@ void release_mmio(mmio_t *mmio, int fd) {
     PRINT("resized the file size: %lu -> %lu", mmio->end - mmio->start,
           mmio->fsize);
   }
+}
+
+void release_mmio(mmio_t *mmio, int fd) {
+  write_back_mmio(mmio, fd);
   bravo_rwlock_destroy(&mmio->rwlock);
   free_log_data(mmio->bitmaplog.log,LOG_4K); 
   free_tables(mmio->radixlog.lgd);

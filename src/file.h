@@ -21,6 +21,8 @@ typedef struct file_struct {
   pthread_mutex_t mutex;
 } file_t;
 
+void finish_files(void);
+
 struct fops_struct {
   int (*open)(const char *pathname, int flags, ...);
   int (*open64)(const char *pathname, int flags, ...);

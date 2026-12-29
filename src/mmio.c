@@ -291,11 +291,9 @@ void dfs_bitmap(log_table_t* table, void* dst, void* end) {
 
 void _checkpoint_mmio(mmio_t *mmio) {
   PRINT("start checkpointing: mmio->ino=%lu mmio->fsize = %d", mmio->ino,mmio->fsize);
-  if (bravo_read_trylock(&mmio->rwlock) == 0) {
-    log_table_t* table = mmio->radixlog.skip;
-    dfs_bitmap(table,mmio->start,mmio->start + mmio->fsize);
-    bravo_read_unlock(&mmio->rwlock);
-  }
+  bravo_read_lock(&mmio->rwlock); /* if somebody is still there wait, for what is not written back now is lost */
+  dfs_bitmap(mmio->radixlog.skip,mmio->start,mmio->start + mmio->fsize);
+  bravo_read_unlock(&mmio->rwlock);
   PRINT("complete checkpointing mmio->ino=%lu", mmio->ino);
 }
 

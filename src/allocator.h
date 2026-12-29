@@ -26,6 +26,7 @@ typedef struct freelist_struct {
 void init_allocator(void);
 
 mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize);
+void write_back_mmio(mmio_t *mmio, int fd);
 void release_mmio(mmio_t *mmio, int fd);
 
 log_table_t *alloc_log_table(table_type_t type);

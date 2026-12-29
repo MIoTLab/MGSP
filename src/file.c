@@ -690,6 +690,39 @@ int close(int fd) {
   return posix.close(fd);
 }
 
+/*
+ * At the end of the program: the files that are still open are written back and cut to their length, as close does it. After
+ * that their descriptors are the kernel's, for what other destructors may still do with them. The mutexes stay locked: a
+ * thread that has been about to use a file waits until the process is gone.
+ */
+void finish_files(void) {
+  static file_t *mine[MAX_FD];
+
+  for (int fd = 0; fd < MAX_FD; fd++) {
+    file_t *file = fd_table[fd];
+
+    for (int i = 0; file != NULL && mine[fd] == NULL && i < 1000; i++) {
+      if (pthread_mutex_trylock(&file->mutex) != 0) {
+        usleep(1000);
+        continue;
+      }
+      mine[fd] = file;
+      file->mmio->ref--;
+    }
+    if (file != NULL && mine[fd] == NULL)
+      fprintf(stderr, "MGSP: descriptor %d is in use, its file is not written back\n", fd);
+  }
+  for (int fd = 0; fd < MAX_FD; fd++) {
+    if (mine[fd] == NULL || mine[fd]->mmio->ref != 0)
+      continue;
+    if (mine[fd]->mmio->ino != 0)
+      write_back_mmio(mine[fd]->mmio, fd);
+    mine[fd]->mmio->ino = 0; /* once for every file */
+    posix.lseek(fd, mine[fd]->pos, SEEK_SET);
+    fd_table[fd] = NULL;
+  }
+}
+
 static void init_libnvmmio(void) {
   init_fops();
   init_allocator();
