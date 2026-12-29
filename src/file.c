@@ -177,12 +177,19 @@ static inline file_t *get_file(int fd) { return (unsigned int)fd < MAX_FD ? fd_t
  * opened for reading. O_TRUNC is left to get_mmio_hash: the file may be open and mapped.
  */
 static int take_over(int (*open_)(const char *pathname, int flags, ...), const char *pathname, int flags, int mode) {
-  int error, fd = open_(pathname, (flags & ~(O_ACCMODE | O_TRUNC)) | O_RDWR, mode);
+  struct stat statbuf;
+  int error, fd;
 
-  if (fd < 0 && (flags & O_ACCMODE) == O_RDONLY && (errno == EACCES || errno == EPERM || errno == EROFS || errno == ETXTBSY))
+  fd = open_(pathname, (flags & ~(O_ACCMODE | O_TRUNC)) | O_RDWR, mode);
+  if (fd < 0 && (flags & O_ACCMODE) == O_RDONLY && (errno == EACCES || errno == EPERM || errno == EROFS || errno == ETXTBSY || errno == EISDIR))
     fd = open_(pathname, flags, mode);
   if (fd < 0)
     return -1;
+  if (__glibc_unlikely(kernel_fstat(fd, &statbuf) == 0 && !S_ISREG(statbuf.st_mode))) {
+    /* A device, a pipe or a directory is the kernel's, opened just as the program wants it. */
+    posix.close(fd);
+    return open_(pathname, flags, mode);
+  }
   error = fd < MAX_FD ? libnvmmio_open(fd, flags, mode) : EMFILE;
   if (error != 0) {
     posix.close(fd);
