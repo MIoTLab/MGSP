@@ -415,42 +415,55 @@ static inline void unlock_entry(idx_entry_t* entry, unsigned long left_index, un
 
 #define SET_LOCK(lock, value) __sync_lock_test_and_set(lock, value)
 
-#define SET_FULLLOCK(lock)                                                           \
-do {                                                                                 \
- do {                                                                                \
-   PRINT("WLOCK\n");\
- } while(!__sync_bool_compare_and_swap(lock, EMPTY_LOCK, FULL_LOCK));                \
-} while(0)
+/*
+ * The lock of a block, or of a file with one descriptor: 0 if nobody has it, FULL_LOCK if a thread writes, else so many threads
+ * read. A writer that has tried for long says so, and no more readers come in: without that many of them could keep it out
+ * for ever. A reader that has tried for longer still comes in all the same, so that many writers cannot do that either.
+ * TRIES counts for all the blocks of a read or write together.
+ */
+#define WRITER_WAITS 128
+#define MANY_TRIES 1000           /* of a writer, about 0.1 ms */
+#define VERY_MANY_TRIES 1000000   /* of a reader, some milliseconds, for it only looks */
 
-#define CLEAN_FULLLOCK(lock)                                                         \
-do {                                                                                 \
- do {                                                                                \
-  if(*lock != 63)HANDLE_ERROR("write unlock = %d\n", *lock);                         \
-  PRINT("UNWLOCK\n");\
- } while(!__sync_bool_compare_and_swap(lock, FULL_LOCK, EMPTY_LOCK));                \
-} while(0)
+static inline void SET_FULLLOCK(uint8_t *lock, int *tries) {
+  for (; !__sync_bool_compare_and_swap(lock, EMPTY_LOCK, FULL_LOCK); *tries += *tries < MANY_TRIES) {
+    const uint8_t now = *(volatile uint8_t *)lock;
 
-#define SET_READLOCK(lock)                                                           \
-do {                                                                                 \
-  uint8_t old_, new_;                                                                \
-  do {                                                                                \
-    old_ = *(volatile uint8_t *)(lock);                                               \
-    if (TEST_WLOCK(&old_) || TEST_FULLRLOCK(&old_)) old_ = 0;                         \
-    new_ = old_ + 1;                                                                  \
-  } while(!__sync_bool_compare_and_swap(lock, old_, new_));                           \
-} while(0)
+    if (now == WRITER_WAITS) {
+      if (__sync_bool_compare_and_swap(lock, WRITER_WAITS, FULL_LOCK))
+        return;
+    } else if (*tries == MANY_TRIES && now != EMPTY_LOCK && !(now & WRITER_WAITS)) {
+      __sync_bool_compare_and_swap(lock, now, now | WRITER_WAITS);
+    }
+  }
+}
 
-#define CLEAN_READLOCK(lock)                                                         \
-do {                                                                                 \
- uint8_t old_, new_;                                                                 \
- do {                                                                                \
-    old_ = *lock;                                                                    \
-    new_ = old_ - 1;                                                                 \
-    if (new_ > old_) HANDLE_ERROR("Too much read unlock");                           \
- } while(!__sync_bool_compare_and_swap(lock, old_, new_));                           \
-} while(0)
+static inline void CLEAN_FULLLOCK(uint8_t *lock) {
+  if (__glibc_unlikely(!TEST_WLOCK(lock))) {
+    HANDLE_ERROR("write unlock = %d", *lock);
+  }
+  __sync_fetch_and_and(lock, WRITER_WAITS); /* another writer may wait */
+}
+
+static inline void SET_READLOCK(uint8_t *lock, int *tries) {
+  for (;; *tries += *tries < VERY_MANY_TRIES) {
+    const uint8_t now = *(volatile uint8_t *)lock;
+
+    if ((now & FULL_LOCK) < FULL_LOCK - 1 && (!(now & WRITER_WAITS) || *tries == VERY_MANY_TRIES) &&
+        __sync_bool_compare_and_swap(lock, now, now + 1))
+      return;
+  }
+}
+
+static inline void CLEAN_READLOCK(uint8_t *lock) {
+  if (__glibc_unlikely(!TEST_RLOCK(lock))) {
+    HANDLE_ERROR("read unlock = %d", *lock);
+  }
+  __sync_fetch_and_sub(lock, 1);
+}
 
 static inline bool lock_table(log_table_t* table, unsigned long index, lock_type_t lock_type){
+  int tries = 0;
   if (lock_type == RLOCK && table->type > TABLE) {
     PRINT("lock_table: table->type = %d\n",table->type);
   }
@@ -473,7 +486,7 @@ static inline bool lock_table(log_table_t* table, unsigned long index, lock_type
             if (__sync_bool_compare_and_swap(lock, old_value, FULL_LOCK)) {
               log_table_t* next_table = get_table_entry(table, index);
               for (int i = 0; i < (int)PTRS_PER_TABLE; i ++)
-                SET_READLOCK(&next_table->lock[i]);
+                SET_READLOCK(&next_table->lock[i],&tries);
               SET_LOCK(lock, 1);
               for (int i = 0; i < (int)PTRS_PER_TABLE; i ++)
                 CLEAN_READLOCK(&next_table->lock[i]);
@@ -491,7 +504,7 @@ static inline bool lock_table(log_table_t* table, unsigned long index, lock_type
           if (__sync_bool_compare_and_swap(lock, old_value, FULL_LOCK)) {
             log_table_t* next_table = get_table_entry(table, index);
             for (int i = 0; i < (int)PTRS_PER_TABLE; i ++)
-              SET_FULLLOCK(&next_table->lock[i]);
+              SET_FULLLOCK(&next_table->lock[i],&tries);
             for (int i = 0; i < (int)PTRS_PER_TABLE; i ++)
               CLEAN_FULLLOCK(&next_table->lock[i]);
             return true;
@@ -628,7 +641,7 @@ do {                                                                            
   PRINT("WRITE_PAGE");                                                                \
   log_lock(boplog,&blog_index,table,table->type);                                     \
   PRINT("write fd = %d tid = %d lock %p %d lock = %d\n", fd, tid, table, index, table->lock[index]); \
-  if (fgl_) SET_FULLLOCK(&(table->lock[index]));                                    \
+  if (fgl_) SET_FULLLOCK(&(table->lock[index]),&tries);                              \
   PRINT("fd = %d locked %p %d fgl = %d lock = %d\n", fd, table, index, fgl_, table->lock[index]); \
   if (test_bit(index,table->bitmap_valid)) {                                          \
     PRINT("dst ntstore(%p, %p, %lu)", dst + dst_offset, src, PAGE_SIZE);              \
@@ -814,9 +827,10 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
   unsigned long log_offset = 0, log_len = 0, index = 0;
   log_size_t log_size;
 
+  int tries = 0;
   bool fgl = (mmio->policy_l == FINELOCK);
   if (!fgl) {
-    SET_FULLLOCK(&(mmio->lock));
+    SET_FULLLOCK(&(mmio->lock),&tries);
   } else {
     //while (mmio->lock) PRINT("fd = %d lock = %d\n",fd ,mmio->lock);
   }
@@ -884,7 +898,7 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
         //runtime_us[2]+=((tv_end[2].tv_sec - tv_begin[2].tv_sec) * 1000000 + tv_end[2].tv_usec - tv_begin[2].tv_usec);
       } else {
         if (fgl) {
-          SET_FULLLOCK(&(table->lock[index]));
+          SET_FULLLOCK(&(table->lock[index]),&tries);
         }
         /* asked for with the block locked: another thread that has written behind this has made the file longer before */
         bool at_end = mmio->fsize <= off + (off_t)log_len;
@@ -1104,6 +1118,7 @@ static inline log_table_t *find_table(log_table_t *table, unsigned long offset, 
  */
 static void lock_blocks(mmio_t *mmio, unsigned long offset, unsigned long len, bool lock) {
   const unsigned long end = offset + len;
+  int tries = 0;
 
   offset -= offset % PAGE_SIZE;
   while (offset < end) {
@@ -1117,7 +1132,7 @@ static void lock_blocks(mmio_t *mmio, unsigned long offset, unsigned long len, b
     }
     for (unsigned long index = get_table_index(offset, TABLE); index < PTRS_PER_TABLE && offset < end; index++) {
       if (lock)
-        SET_READLOCK(&table->lock[index]);
+        SET_READLOCK(&table->lock[index], &tries);
       else
         CLEAN_READLOCK(&table->lock[index]);
       offset += PAGE_SIZE;
@@ -1150,11 +1165,12 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
    */                     
   PRINT("mmio_read_mgl start fd = %d", fd);
   log_table_t *prev_table = NULL;
+  int tries = 0;
   bool finelock = (mmio->policy_l == FINELOCK);
   if (finelock)
     lock_blocks(mmio, offset, len, true);
   else
-    SET_READLOCK(&mmio->lock);
+    SET_READLOCK(&mmio->lock, &tries);
   /* Asked for with the locks held: the policy has changed before the first write that is not in the file as well. */
   bool readopt = (mmio->policy_g == READOPT);
   if (!readopt) {
