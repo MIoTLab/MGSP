@@ -614,6 +614,7 @@ void release_mmio(mmio_t *mmio, int fd) {
   init_mmio(mmio);
   PRINT("initial the mmio");
   PUSH_COLLECTOR(mmio, local_mmio_collector, global_mmio_list);
+  give_back(&local_mmio_collector, global_mmio_list); /* there are 1024 of them, and any number of threads */
 }
 
 log_table_t *alloc_log_table(table_type_t type) {
