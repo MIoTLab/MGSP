@@ -606,6 +606,7 @@ static void free_tables(log_table_t *table) {
 
 /* What is in the logs goes to the file, and the file gets its length. FD is one of its descriptors. */
 void write_back_mmio(mmio_t *mmio, int fd) {
+  struct stat statbuf;
   int s;
 
   _checkpoint_mmio(mmio);
@@ -615,8 +616,9 @@ void write_back_mmio(mmio_t *mmio, int fd) {
   }
   PRINT("unmapped memory-mapped file");
 
+  /* A file that has its length already stays as it is, also its time. */
   fd = descriptor_for_writing(mmio, fd);
-  if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
+  if (kernel_fstat(fd, &statbuf) == 0 && statbuf.st_size != mmio->fsize && (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
     s = posix.ftruncate(fd, mmio->fsize);
     if (__glibc_unlikely(s != 0)) {
       HANDLE_ERROR("ftruncate");
