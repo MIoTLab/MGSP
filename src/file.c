@@ -423,6 +423,42 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t pos) {
   return posix.pwrite(fd, buf, count, pos);
 }
 
+/*
+ * What a program calls instead that has been compiled with _FORTIFY_SOURCE, as most of a distribution are. The size of the
+ * buffer comes with the call, and one that would write behind its end ends the program.
+ */
+extern void __chk_fail(void) __attribute__((noreturn));
+
+ssize_t __read_chk(int fd, void *buf, size_t len, size_t size) {
+  if (len > size)
+    __chk_fail();
+  return read(fd, buf, len);
+}
+
+ssize_t __pread_chk(int fd, void *buf, size_t count, off_t pos, size_t size) {
+  if (count > size)
+    __chk_fail();
+  return pread(fd, buf, count, pos);
+}
+
+ssize_t __pread64_chk(int fd, void *buf, size_t count, off64_t pos, size_t size) {
+  if (count > size)
+    __chk_fail();
+  return pread64(fd, buf, count, pos);
+}
+
+int __open_2(const char *pathname, int flags) {
+  if (flags & O_CREAT) /* the mode is missing */
+    __chk_fail();
+  return open(pathname, flags);
+}
+
+int __open64_2(const char *pathname, int flags) {
+  if (flags & O_CREAT)
+    __chk_fail();
+  return open64(pathname, flags);
+}
+
 int fsync(int fd) {
   file_t *file;
 
