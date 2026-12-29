@@ -22,16 +22,6 @@ extern long long call_number[];
 extern long long runtime_us[];
 unsigned long write_size = 0;
 
-void ntstore(void *dst, void *src, size_t n) {
-  pmem_memcpy_nodrain(dst, src, n);
-  write_size+=n;
-}
-
-void flush(void *addr, size_t n) {
-  pmem_flush(addr, n);
-  write_size+=n;
-}
-
 #define LOCK_ENTRIES(type_, mmio_, offset_, len_, entries_head_)         \
   do {                                                                   \
     log_table_t *table_;                                                 \

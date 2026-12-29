@@ -224,26 +224,42 @@ static void __attribute__((destructor)) remove_logs(void) {
   PRINT("finished");
 }
 
+#ifndef MAP_SYNC /* in the headers since glibc 2.28 */
+#define MAP_SHARED_VALIDATE 0x03
+#define MAP_SYNC 0x80000
+#endif
+
+/*
+ * Maps a file. With MAP_SYNC what has been flushed is still there after a power failure, also where the file system has
+ * given the file new blocks. A file system without DAX refuses that. An ordinary mapping is enough to try MGSP there.
+ */
+static void *map_file(size_t len, int prot, int fd) {
+  static bool said = false;
+  void *addr = mmap(NULL, len, prot, MAP_SHARED_VALIDATE | MAP_SYNC | MAP_POPULATE, fd, 0);
+
+  if (addr == MAP_FAILED && errno == EOPNOTSUPP) {
+    if (!said)
+      fprintf(stderr, "MGSP: no DAX here, files are not safe from a power failure\n");
+    said = true;
+    addr = mmap(NULL, len, prot, MAP_SHARED | MAP_POPULATE, fd, 0);
+  }
+  return addr;
+}
+
 static void *mmap_logfile(const char *path, size_t len) {
   void *addr;
-  int fd, flags, s;
+  int fd, s;
 
-  if (path == NULL) {
-    fd = -1;
-    flags = MAP_ANONYMOUS | MAP_SHARED_VALIDATE | MAP_SYNC;
-  } else {
-    fd = posix.open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
-    if (__glibc_unlikely(fd == -1)) {
-      HANDLE_ERROR("open(%s)", path);
-    }
-    s = posix_fallocate(fd, 0, len);
-    if (__glibc_unlikely(s != 0)) {
-      HANDLE_ERROR("posix_fallocate, len=%lu, error = %d", len, s);
-    }
-    flags = MAP_SHARED_VALIDATE | MAP_SYNC | MAP_POPULATE;
+  fd = posix.open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+  if (__glibc_unlikely(fd == -1)) {
+    HANDLE_ERROR("open(%s)", path);
+  }
+  s = posix_fallocate(fd, 0, len);
+  if (__glibc_unlikely(s != 0)) {
+    HANDLE_ERROR("posix_fallocate, len=%lu, error = %d", len, s);
   }
 
-  addr = mmap(0, len, PROT_READ | PROT_WRITE, flags, fd, 0);
+  addr = map_file(len, PROT_READ | PROT_WRITE, fd);
   if (__glibc_unlikely(addr == MAP_FAILED)) {
     HANDLE_ERROR("mmap");
   }
@@ -446,7 +462,7 @@ mmio_t *get_new_mmio(int fd, int flags, unsigned long ino,
 
   prot = get_prot(flags);
   PRINT("flag = %d, prot = %d",flags, prot);
-  addr = mmap(NULL, len, prot, MAP_SHARED_VALIDATE | MAP_SYNC | MAP_POPULATE, fd, 0);
+  addr = map_file(len, prot, fd);
   PRINT("addr = %p len = %d",addr,len);
   if (__glibc_unlikely(addr == MAP_FAILED)) {
     HANDLE_ERROR("mmap");

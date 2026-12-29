@@ -1,13 +1,15 @@
 #ifndef LIBNVMMIO_CONFIG_H
 #define LIBNVMMIO_CONFIG_H
 
-#define DEFAULT_PMEM_PATH "/mnt/pmem_emul"
+#define DEFAULT_PMEM_PATH "/mnt/pmem"
 #define MAX_FD 512
 #define FILE_HASH_SIZE MAX_FD
 #define NR_MMIOS (MAX_FD << 1)
 #define BASIC_MMAP_SIZE (1UL << 26) /* 64MB */
+#ifndef LOG_FILE_SIZE /* the tests need less */
 #define LOG_FILE_SIZE (1UL << 32)   /* 4GB */
 #define NR_ALLOC_TABLES (1UL << 19)
+#endif
 #define NR_NODE_FILL 512
 #define NR_MMIO_FILL 50
 #define DEFAULT_MMAP_SIZE (1 << (PAGE_SHIFT + BITS_PER_LEVEL)) /* 2MB */

@@ -190,9 +190,7 @@ int open(const char *pathname, int flags, ...) {
 
 
   fd = posix.open(pathname, flags, mode);  
-  if (flags & O_ATOMIC || memcmp(pathname, "/mnt/pmem_emul/test.db", 22) == 0 || memcmp(pathname, "/mnt/pmem_emul/tpcc.db", 22) == 0 || memcmp(pathname, "/mnt/pmem_emul/database.tkh", 27) == 0 || memcmp(pathname, "/mnt/pmem_emul/casket-ulog", 27) == 0) {
-    if (strstr(pathname, "journal") != NULL || strstr(pathname, "shm") != NULL)
-        return fd;
+  if (flags & O_ATOMIC) {
     PRINT("open pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
     libnvmmio_open(fd, flags, mode);
   }
@@ -217,9 +215,7 @@ int open64(const char *pathname, int flags, ...) {
   fd = posix.open64(pathname, flags, mode);
   PRINT("open64 pathname=%s, flags=%d, fd=%d\n", pathname, flags, fd);
     
-  if (flags & O_ATOMIC || memcmp(pathname, "/mnt/pmem_emul/test.db", 22) == 0 || memcmp(pathname, "/mnt/pmem_emul/tpcc.db", 22) == 0 || memcmp(pathname, "/mnt/pmem_emul/database.tkh", 27) == 0 || memcmp(pathname, "/mnt/pmem_emul/casket-ulog", 27) == 0) {
-    if (strstr(pathname, "journal") != NULL || strstr(pathname, "shm") != NULL)
-        return fd;
+  if (flags & O_ATOMIC) {
     PRINT("open64 pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
     libnvmmio_open(fd, flags, mode);
   }

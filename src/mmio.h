@@ -2,7 +2,6 @@
 #define LIBNVMMIO_MMAP_H
 
 #include <libpmem.h>
-#include <immintrin.h>
 #include <pthread.h>
 
 #include "radixlog.h"
@@ -42,20 +41,22 @@ typedef struct mmio_struct {
   int ref;
 } mmio_t;
 
-//void ntstore(void *dst, void *src, size_t n);
-//void flush(void *addr, size_t n);
+#ifndef DIRECT_PMEM
 
-//#define NTSTORE(dst, src, n) ntstore(dst,src,n) 
-//#define FENCE() pmem_drain()
-//#define FLUSH(addr, n) flush(addr,n) 
+#define NTSTORE(dst, src, n) pmem_memcpy_nodrain(dst, src, n)
+#define FENCE() pmem_drain()
+#define FLUSH(addr, n) pmem_flush(addr, n)
 
-// #define NTSTORE(dst, src, n) pmem_memcpy_nodrain(dst, src, n)
-// #define FENCE() pmem_drain()
-// #define FLUSH(addr, n) pmem_flush(addr, n)
+#else /* see the Makefile */
 
+#include <immintrin.h>
+
+#ifndef memmove_movnt_avx512f_clwb
+void memmove_movnt_avx512f_clwb(char *dest, const char *src, size_t len);
+#endif
 
 #ifdef Profile
-static inline void NTSTORE(void* dst, void* src, size_t n) {
+static inline void NTSTORE(void* dst, const void* src, size_t n) {
     memmove_movnt_avx512f_clwb(dst, src, n);
     total_write_size += n;
 }
@@ -81,6 +82,7 @@ static inline void FLUSH(void *buf, uint64_t len) {
 #endif
 }
 
+#endif /* DIRECT_PMEM */
 
 ssize_t read_redolog(struct slist_head *entries_head, void *dst,
                      void *file_addr, unsigned long offset, unsigned long len);
