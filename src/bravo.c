@@ -12,7 +12,9 @@
 
 #define BILLION 1000000000L
 #define N 9
+#ifndef NR_ENTRIES /* tests/lock.c wants few */
 #define NR_ENTRIES 4096
+#endif
 
 volatile bravo_rwlock_t *visible_readers[NR_ENTRIES] = {
     0,
