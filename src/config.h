@@ -11,7 +11,7 @@
 #define NR_ALLOC_TABLES (1UL << 19)
 #endif
 #define NR_NODE_FILL 512
-#define NR_MMIO_FILL 50
+#define NR_MMIO_FILL 1 /* a thread seldom needs a second one, and other threads need them too */
 #define DEFAULT_MMAP_SIZE (1 << (PAGE_SHIFT + BITS_PER_LEVEL)) /* 2MB */
 #define HYBRID_WRITE_RATIO (40)
 #define SYNC_PERIOD (1000000000000)

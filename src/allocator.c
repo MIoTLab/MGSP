@@ -58,6 +58,8 @@ static flist_t *global_table_list = NULL;
 static __thread flist_t *local_table_provider = NULL;
 static __thread flist_t *local_table_collector = NULL;
 
+static pthread_key_t local_lists; /* set in every thread that has lists of its own */
+
 flist_t *alloc_flist(unsigned long skip_unit) {
   flist_t *new_list;
   int s;
@@ -80,6 +82,53 @@ flist_t *alloc_flist(unsigned long skip_unit) {
   }
 
   return new_list;
+}
+
+flist_t *alloc_local_flist(unsigned long skip_unit) {
+  if (__glibc_unlikely(pthread_setspecific(local_lists, &local_lists) != 0)) {
+    HANDLE_ERROR("pthread_setspecific");
+  }
+  return alloc_flist(skip_unit);
+}
+
+/* What is in a list of this thread goes to the global one, as one unit of it. */
+static void give_back(flist_t **local, flist_t *global) {
+  flist_t *list = *local;
+
+  if (list == NULL)
+    return;
+  *local = NULL;
+  if (!slist_empty(&list->list_head)) {
+    struct slist_head *last = list->list_head.next;
+    fnode_t *node;
+
+    while (last->next != NULL)
+      last = last->next;
+    node = SLIST_ENTRY(last, fnode_t, list);
+    MUTEX_LOCK(&global->mutex);
+    last->next = global->list_head.next;
+    global->list_head.next = list->list_head.next;
+    slist_push(&node->skip, &global->skip_head);
+    global->skip_cnt++;
+    MUTEX_UNLOCK(&global->mutex);
+  }
+  pthread_mutex_destroy(&list->mutex);
+  free(list);
+}
+
+/* Runs in a thread that ends. */
+static void give_back_local_lists(void *unused) {
+  (void)unused;
+  for (int i = 0; i < NR_LOG_SIZES; i++) {
+    give_back(&local_log_provider[i], global_log_list[i]);
+    give_back(&local_log_collector[i], global_log_list[i]);
+  }
+  give_back(&local_idx_provider, global_idx_list);
+  give_back(&local_idx_collector, global_idx_list);
+  give_back(&local_mmio_provider, global_mmio_list);
+  give_back(&local_mmio_collector, global_mmio_list);
+  give_back(&local_table_provider, global_table_list);
+  give_back(&local_table_collector, global_table_list);
 }
 
 inline fnode_t *get_fnode(void) {
@@ -567,6 +616,10 @@ void free_idx_entry(idx_entry_t *entry, log_size_t log_size) {
 void init_allocator(void) {
   //int tmp = 
   get_env();
+
+  if (__glibc_unlikely(pthread_key_create(&local_lists, give_back_local_lists) != 0)) {
+    HANDLE_ERROR("pthread_key_create");
+  }
 
   for (int i = 0; i < num_time; i++) {
     call_number[i] = 0;

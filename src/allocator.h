@@ -38,6 +38,7 @@ void *alloc_log_data(log_size_t log_size);
 void free_log_data(void *data, log_size_t log_size);
 
 flist_t *alloc_flist(unsigned long skip_unit);
+flist_t *alloc_local_flist(unsigned long skip_unit);
 fnode_t *get_fnode(void);
 void put_fnode(fnode_t *node);
 
@@ -61,7 +62,7 @@ void put_local_collector(fnode_t *node, flist_t *local_collector,
   do {                                                                    \
     fnode_t *node_;                                                       \
     if (__glibc_unlikely(provider_ == NULL)) {                            \
-      provider_ = alloc_flist(0);                                         \
+      provider_ = alloc_local_flist(0);                                   \
     }                                                                     \
     if (__glibc_unlikely(slist_empty(&provider_->list_head))) {           \
       fill_local_provider(provider_, global_);                            \
@@ -75,7 +76,7 @@ void put_local_collector(fnode_t *node, flist_t *local_collector,
   do {                                               \
     fnode_t *node_;                                  \
     if (__glibc_unlikely(collector_ == NULL)) {      \
-      collector_ = alloc_flist(global_->skip_unit);  \
+      collector_ = alloc_local_flist(global_->skip_unit); \
     }                                                \
     node_ = get_fnode();                             \
     node_->ptr = obj_;                               \
