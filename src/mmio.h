@@ -91,6 +91,7 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
 ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf,off_t len, unsigned long tid);
 
 void truncate_check(int fd, mmio_t *mmio, off_t length);
+void set_lock_policy(mmio_t *mmio, policy_l_t policy);
 
 void create_checkpoint_thread(mmio_t *mmio);
 void dfs_bitmap(log_table_t* table, void* dst, void* end);

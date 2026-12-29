@@ -55,6 +55,7 @@ mmio_t *get_mmio_hash(unsigned long ino) {
       mmio = (mmio_t *)node->ptr;
       if (ino == mmio->ino) {
         mmio->ref++;
+        set_lock_policy(mmio, FINELOCK);
         /* Unlock the list. */
         MUTEX_UNLOCK(&file_hash[index].mutex);
         return mmio;
@@ -83,10 +84,11 @@ mmio_t *put_mmio_hash(unsigned long ino, mmio_t *mmio) {
     LIST_FOR_EACH_ENTRY(hnode, &file_hash[index].head, list) {
       tmp_mmio = (mmio_t *)hnode->ptr;
       if (ino == tmp_mmio->ino) {
+        tmp_mmio->ref++;
+        set_lock_policy(tmp_mmio, FINELOCK);
+        PRINT("tmp_mmio = %p tmp_mmio->ref = %d\n",tmp_mmio, tmp_mmio->ref);
         /* Unlock the list. */
         MUTEX_UNLOCK(&file_hash[index].mutex);
-        tmp_mmio->ref++;
-        PRINT("tmp_mmio = %p tmp_mmio->ref = %d\n",tmp_mmio, tmp_mmio->ref);
         return tmp_mmio;
       }
     }
@@ -128,6 +130,8 @@ void delete_mmio_hash(int fd, file_t *file) {
           list_del(&hnode->list);
           free(hnode);
           release_mmio(mmio, file->flags, fd);
+        } else if (mmio->ref == 1) {
+          set_lock_policy(mmio, FILELOCK);
         }
       }
     }

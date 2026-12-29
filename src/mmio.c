@@ -96,6 +96,15 @@ static inline void increase_size(unsigned long *cnt, long size) {
   } while (!__sync_bool_compare_and_swap(cnt, old, new));
 }
 
+/* One lock for the file or one for every block: nobody reads or writes while this changes, for neither kind knows of the other. */
+void set_lock_policy(mmio_t *mmio, policy_l_t policy) {
+  if (mmio->policy_l == policy)
+    return;
+  bravo_write_lock(&mmio->rwlock);
+  mmio->policy_l = policy;
+  bravo_write_unlock(&mmio->rwlock);
+}
+
 /*
  * TODO: check conditions
  * 1. FS space
@@ -1230,8 +1239,6 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
     lock_blocks(mmio, offset, len, false);
   else
     CLEAN_READLOCK(&mmio->lock);
-  if (finelock && mmio->ref == 1)
-    mmio->policy_l = FILELOCK;
  /*
    * Release the reader-lock of the mmio.
    */
