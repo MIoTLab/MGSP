@@ -242,8 +242,7 @@ void dfs_bitmap(log_table_t* table, void* dst, void* end) {
           page_index = find_first_bit(entry->bitmap,PTRS_PER_PAGE);
         }
       }
-      free_log_data(entry->log, LOG_4K);
-      free_idx_entry(entry, LOG_4K);
+      free_idx_entry(entry, LOG_4K); /* with its log */
     }
     clear_bit(index,table->bitmap);
     clear_bit(index,table->bitmap_valid);
