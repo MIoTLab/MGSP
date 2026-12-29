@@ -26,7 +26,7 @@ typedef struct mmio_struct {
   void *end;
   unsigned long ino;
   unsigned long offset;
-  unsigned long epoch;
+  unsigned long dev;
   policy_t policy;
   policy_g_t policy_g;
   policy_l_t policy_l;

@@ -36,7 +36,7 @@ static inline int get_hash_index(unsigned long ino) {
  * list locked: threads that open a file at the same moment must get the same MMIO, and a file that is just being closed
  * has its length only after that.
  */
-mmio_t *get_mmio_hash(int fd, int flags, unsigned long ino) {
+mmio_t *get_mmio_hash(int fd, int flags, unsigned long dev, unsigned long ino) {
   mmio_t *mmio;
   hash_node_t *hnode;
   struct stat statbuf;
@@ -50,7 +50,7 @@ mmio_t *get_mmio_hash(int fd, int flags, unsigned long ino) {
   if (!list_empty(&file_hash[index].head)) {
     LIST_FOR_EACH_ENTRY(hnode, &file_hash[index].head, list) {
       mmio = (mmio_t *)hnode->ptr;
-      if (ino == mmio->ino) {
+      if (ino == mmio->ino && dev == mmio->dev) {
         mmio->ref++;
         set_lock_policy(mmio, FINELOCK);
         /* Unlock the list. */
@@ -65,6 +65,7 @@ mmio_t *get_mmio_hash(int fd, int flags, unsigned long ino) {
     HANDLE_ERROR("fstat");
   }
   mmio = get_new_mmio(fd, flags, ino, statbuf.st_size);
+  mmio->dev = dev;
   mmio->ref = 1;
   FLUSH(mmio, sizeof(mmio_t));
   FENCE();
@@ -95,7 +96,7 @@ void delete_mmio_hash(int fd, file_t *file) {
   if (!list_empty(&file_hash[index].head)) {
     LIST_FOR_EACH_ENTRY_SAFE(hnode, tmp, &file_hash[index].head, list) {
       mmio = (mmio_t *)hnode->ptr;
-      if (ino == mmio->ino) {
+      if (mmio == file->mmio) {
         mmio->ref--;
         if (mmio->ref <= 0) {
           _checkpoint_mmio(mmio);
