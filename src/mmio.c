@@ -264,6 +264,19 @@ void _checkpoint_mmio(mmio_t *mmio) {
   PRINT("complete checkpointing mmio->ino=%lu", mmio->ino);
 }
 
+/*
+ * Turns NBITS bits of a map around, from START on. With a lock for every block, threads that write to other blocks of the
+ * same table change its map at the same time. SHARED: so do that atomically. The bits of a locked block are the thread's own.
+ */
+static inline void turn_bits(unsigned long *map, unsigned int start, unsigned int nbits, bool shared) {
+  const unsigned long mask = (nbits < BITS_PER_LONG ? (1UL << nbits) - 1 : ~0UL) << start;
+
+  if (shared)
+    __sync_fetch_and_xor(map, mask);
+  else
+    *map ^= mask;
+}
+
 static inline void log_bitmap(Log* blog, bitmap_Op_log* boplog, int* blog_index, unsigned long* bitmap, unsigned int start, unsigned int nbits) {
   PRINT("index = %d,bitmap = %p start = %d, nbits = %d",*blog_index,bitmap,start,nbits);
   PRINT("bitmap = %p index_bitmap = %p",bitmap,boplog[*blog_index].bitmap);
@@ -599,7 +612,7 @@ do {                                                                            
     if (write_back_) memcpy(dst + dst_offset, src,PAGE_SIZE);                         \
     PRINT("log memcpy(%p, %d, %p, %lu)\n", dst, dst_offset, src ,PAGE_SIZE);          \
   }                                                                                   \
-  clear_bit(index,table->bitmap);                                                     \
+  if (test_bit(index,table->bitmap)) turn_bits(table->bitmap,index,1,fgl_);           \
   log_bitmap(blog,boplog,&blog_index,table->bitmap_valid,index,1);                    \
 } while(0) 
 
@@ -840,7 +853,7 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
             if (!bitmap_empty(&tmp,PTRS_PER_PAGE))
               bitmap_set(log_entry->bitmap,0,PTRS_PER_PAGE);
           }
-          set_bit(index,table->bitmap);
+          turn_bits(table->bitmap,index,1,fgl);
           //FLUSH(table->bitmap,BYTE_PER_LONG);
           PRINT("set index = %lu of table->type = %d", index, table->type);
         }
@@ -919,7 +932,7 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   PRINT("before unlock\n");
   for (int i = 0; i <= blog_index; i++) {
     PRINT("i = %d bitmap = %p start = %d, nbits = %d",i, boplog[i].bitmap,boplog[i].start,boplog[i].nbits);
-    bitmap_not(boplog[i].bitmap,boplog[i].start,boplog[i].nbits);
+    turn_bits(boplog[i].bitmap,boplog[i].start,boplog[i].nbits,fgl && boplog[i].type >= TABLE);
     if (fgl) {
       if (boplog[i].type >= TABLE) {
         log_table_t* table = (log_table_t*)boplog[i].locked_entry;
