@@ -483,6 +483,29 @@ static inline bool lock_table(log_table_t* table, unsigned long index, lock_type
   return true;
 }
 
+/*
+ * Takes a table into use. As long as the bit in its parent is not set nothing in it counts. The first thread that comes
+ * empties the table and sets the bit, and the others wait for that.
+ */
+static inline void use_table(log_table_t *parent, unsigned long index) {
+  static int busy;
+
+  if (__atomic_load_n(&parent->bitmap[0], __ATOMIC_ACQUIRE) >> index & 1)
+    return;
+  while (__sync_lock_test_and_set(&busy, 1))
+    ;
+  if (!test_bit(index, parent->bitmap)) {
+    log_table_t *table = parent->entries[index];
+
+    if (table != NULL && (table->bitmap[0] != 0 || table->bitmap_valid[0] != 0)) {
+      table->bitmap[0] = table->bitmap_valid[0] = 0;
+      FLUSH(table->bitmap_valid, BYTE_PER_LONG * 2);
+    }
+    __sync_fetch_and_or(&parent->bitmap[0], 1UL << index);
+  }
+  __sync_lock_release(&busy);
+}
+
 #define GET_NEXT_LEVEL_TABLE(table_,offset_)                                          \
   do {                                                                                \
     unsigned long index_ = get_table_index(offset_,table_->type);                     \
@@ -518,19 +541,7 @@ static inline bool lock_table(log_table_t* table, unsigned long index, lock_type
       if ((off_ << BITS_PER_LEVEL) & ((1UL << OFFSET_SHIFT) - 1))                     \
         off_ <<= BITS_PER_LEVEL;                                                      \
       PRINT("index = %d table = %p table->parent = %p\n", table_->index, table_, table_->parent);\
-      if (!test_bit(table_->index,table_->parent->bitmap)) {                          \
-        bool changed = false;                                                         \
-        if (!bitmap_empty(table_->bitmap,PTRS_PER_TABLE)) {                           \
-          bitmap_zero(table_->bitmap,PTRS_PER_TABLE);                                 \
-          changed = true;                                                             \
-        }                                                                             \
-        if (!bitmap_empty(table_->bitmap_valid,PTRS_PER_TABLE)) {                     \
-          bitmap_zero(table_->bitmap_valid,PTRS_PER_TABLE);                           \
-          changed = true;                                                             \
-        }                                                                             \
-        if (changed) FLUSH(table_->bitmap_valid,BYTE_PER_LONG*2);                     \
-        set_bit(table_->index,table_->parent->bitmap);                                \
-      }                                                                               \
+      use_table(table_->parent, table_->index);                                       \
       if (!(                                                                           \
       table_->type > TABLE && \
         (offset_ >> (BITS_PER_LEVEL * (table_->type - TABLE) + PAGE_SHIFT)) ==          \
@@ -756,7 +767,7 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   } else {
     if (prev_table->index!=63 && prev_table->offset + TABLE_SIZE[prev_table->type] <= (unsigned long)offset && prev_table->offset + 2 * TABLE_SIZE[prev_table->type] >= (unsigned long)(offset + len)) {
       PRINT("use next prev_table %d", prev_table->type);
-      set_bit(prev_table->index + 1, prev_table->parent->bitmap);
+      use_table(prev_table->parent, prev_table->index + 1);
       log_table_t* next = get_table_entry(prev_table->parent,prev_table->index + 1);
       subtree = next;
     } else {
@@ -787,7 +798,7 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
       //if (table->type == TABLE || log_len > TABLE_SIZE[table->type - 2])
       if (table->type <= LMD && (table->type == TABLE || log_len > TABLE_SIZE[table->type - 1]) )
         break;  
-      set_bit(index,table->bitmap);     
+      use_table(table, index);
       if (fgl) lock_table(table,index,IWLOCK);
       PRINT("table = %p subtree = %p test bit bitmap = %d test valid = %d",table, subtree, test_bit(3, table->bitmap),test_bit(3, table->bitmap_valid));
       table = get_table_entry(table,index);
