@@ -89,7 +89,7 @@ The published version is the commit ```1fa3453```. If you compare with MGSP plea
 * **Resources.** Files and threads give back their logs and tables when they end, so programs that open many files do not run out of them.
 * **Programs.** Descriptors for reading, for writing only and for appending work, files are written back when a program ends without closing them, children leave the files of their parent alone, and errors are returned instead of ending the program. The library exports nothing but the functions that it takes over; before, it shared variables with programs that had the same names, and MySQL crashed when it started.
 
-The history has one commit for each of these defects.
+[Pull request #1](https://github.com/MIoTLab/MGSP/pull/1) has one commit for each of these defects.
 
 ## Contact
 If you have any questions, please contact us at ```hc.du@my.cityu.edu.hk```.
