@@ -22,12 +22,10 @@
 struct timeval tv_begin[num_time],tv_end[num_time];
 long long call_number[num_time];
 long long runtime_us[num_time];
-char address[10][255];
-int address_index = 0;
 
 extern unsigned long write_size;
 extern struct fops_struct posix;
-static char logdir_path[128];
+static char logdir_path[900];
 static unsigned long libnvmmio_pid;
 
 #ifdef Profile
@@ -221,7 +219,9 @@ static int get_env(void) {
 
   libnvmmio_pid = getpid();
 
-  sprintf(logdir_path, DIR_PATH, pmem_path, libnvmmio_pid);
+  if (snprintf(logdir_path, sizeof(logdir_path), DIR_PATH, pmem_path, libnvmmio_pid) >= (int)sizeof(logdir_path)) {
+    HANDLE_ERROR("PMEM_PATH is too long");
+  }
   PRINT("logdir_path=%s", logdir_path);
   return mkdir(logdir_path, 0700);
 }
@@ -234,9 +234,6 @@ static void __attribute__((destructor)) remove_logs(void) {
   if (getpid() != (pid_t)libnvmmio_pid)
     return; /* a child: the files and the logs are its parent's */
   finish_files();
-  for (int i = 0; i < address_index; i++) {
-    PRINT("%s", address[i]);
-  }
   PRINT("write_size = %lu\n", write_size);
 #ifdef Profile
   /*
@@ -317,7 +314,6 @@ static void *mmap_logfile(const char *path, size_t len) {
   }
 
   PRINT("file=%s, len=%s, addr=%p", path, get_readable_size(len), addr);
-  sprintf(address[address_index++],"file=%s, len=%lu, addr=%p\n", path, len, addr);
   return addr;
 }
 
