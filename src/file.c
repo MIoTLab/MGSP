@@ -514,7 +514,7 @@ int ftruncate(int fd, off_t length) {
     PRINT("ftruncate length = %d", length);
     file->mmio->fsize = length;
     MUTEX_UNLOCK(&file->mutex);
-    // return 0;
+    return 0; /* the file is cut to this length when it is closed: until then it has to be as long as its mapping */
   }
   if (__glibc_unlikely(posix.ftruncate == NULL)) {
     posix.ftruncate = dlsym(RTLD_NEXT, "ftruncate");
@@ -539,7 +539,7 @@ int ftruncate64(int fd, off_t length) {
     // printf("file->mmio->fsize = %d mmap_size = %lu end - start = %lu mmio = %p mmio->start = %p\n", file->mmio->fsize, file->mmio->mmap_size, file->mmio->end - file->mmio->start, file->mmio, file->mmio->start);
     PRINT("mmio = %p file size = %d\n", file->mmio, length);
     MUTEX_UNLOCK(&file->mutex);
-    // return 0;
+    return 0; /* the file is cut to this length when it is closed: until then it has to be as long as its mapping */
   }
   if (__glibc_unlikely(posix.ftruncate == NULL)) {
     posix.ftruncate = dlsym(RTLD_NEXT, "ftruncate64");
