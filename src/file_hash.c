@@ -34,9 +34,9 @@ static inline int get_hash_index(unsigned long ino) {
 /*
  * The MMIO of a file that has just been opened, a new one if nobody else has the file open. All of this happens with the
  * list locked: threads that open a file at the same moment must get the same MMIO, and a file that is just being closed
- * has its length only after that.
+ * has its length only after that. EMPTY: with O_TRUNC the file loses its contents.
  */
-mmio_t *get_mmio_hash(int fd, int flags, unsigned long dev, unsigned long ino) {
+mmio_t *get_mmio_hash(int fd, unsigned long dev, unsigned long ino, bool empty) {
   mmio_t *mmio;
   hash_node_t *hnode;
   struct stat statbuf;
@@ -53,6 +53,8 @@ mmio_t *get_mmio_hash(int fd, int flags, unsigned long dev, unsigned long ino) {
       if (ino == mmio->ino && dev == mmio->dev) {
         mmio->ref++;
         set_lock_policy(mmio, FINELOCK);
+        if (empty)
+          mmio_truncate(mmio, fd, 0);
         /* Unlock the list. */
         MUTEX_UNLOCK(&file_hash[index].mutex);
         return mmio;
@@ -61,10 +63,13 @@ mmio_t *get_mmio_hash(int fd, int flags, unsigned long dev, unsigned long ino) {
   }
 
   /* If the MMIO is not in the list, add a new one to the list. */
+  if (__glibc_unlikely(empty && posix.ftruncate(fd, 0) != 0)) {
+    HANDLE_ERROR("ftruncate");
+  }
   if (__glibc_unlikely(posix.__fxstat(_STAT_VER, fd, &statbuf) != 0)) {
     HANDLE_ERROR("fstat");
   }
-  mmio = get_new_mmio(fd, flags, ino, statbuf.st_size);
+  mmio = get_new_mmio(fd, ino, statbuf.st_size);
   mmio->dev = dev;
   mmio->ref = 1;
   FLUSH(mmio, sizeof(mmio_t));
@@ -102,7 +107,7 @@ void delete_mmio_hash(int fd, file_t *file) {
           _checkpoint_mmio(mmio);
           list_del(&hnode->list);
           free(hnode);
-          release_mmio(mmio, file->flags, fd);
+          release_mmio(mmio, fd);
         } else if (mmio->ref == 1) {
           set_lock_policy(mmio, FILELOCK);
         }

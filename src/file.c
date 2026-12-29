@@ -46,9 +46,11 @@ static int libnvmmio_open(int fd, int flags, int mode) {
 
   if (__glibc_unlikely((unsigned long)statbuf.st_size > TABLE_SIZE[LGD]))
     return EFBIG; /* the tables have no room for more */
+  if (__glibc_unlikely(statbuf.st_size == 0 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY))
+    return 0; /* there is nothing to map, and nobody can write: the kernel says that it is empty */
 
   ino = statbuf.st_ino;
-  mmio = get_mmio_hash(fd, flags, statbuf.st_dev, ino);
+  mmio = get_mmio_hash(fd, statbuf.st_dev, ino, flags & O_TRUNC);
   PRINT("fd = %d mmio->fsize = %d",fd, mmio->fsize);
   file = (file_t *)malloc(sizeof(file_t));
   if (__glibc_unlikely(file == NULL)) {
@@ -163,16 +165,39 @@ void init_fops(void) {
 /* The file of MGSP that has this descriptor, or NULL: also for numbers that are none or for which there is no room here */
 static inline file_t *get_file(int fd) { return (unsigned int)fd < MAX_FD ? fd_table[fd] : NULL; }
 
-/* Takes over a file that has been opened, and returns its descriptor. If that is not possible the file is closed again. */
-static int take_over(int fd, int flags, int mode) {
-  int error = fd < MAX_FD ? libnvmmio_open(fd, flags, mode) : EMFILE;
+/*
+ * Opens a file for MGSP and returns the descriptor or -1. All descriptors of a file share one mapping, so the file is opened
+ * for reading and writing whatever the program wants, which is checked at every call. A file that nobody may write to is
+ * opened for reading. O_TRUNC is left to get_mmio_hash: the file may be open and mapped.
+ */
+static int take_over(int (*open_)(const char *pathname, int flags, ...), const char *pathname, int flags, int mode) {
+  int error, fd = open_(pathname, (flags & ~(O_ACCMODE | O_TRUNC)) | O_RDWR, mode);
 
+  if (fd < 0 && (flags & O_ACCMODE) == O_RDONLY && (errno == EACCES || errno == EPERM || errno == EROFS || errno == ETXTBSY))
+    fd = open_(pathname, flags, mode);
+  if (fd < 0)
+    return -1;
+  error = fd < MAX_FD ? libnvmmio_open(fd, flags, mode) : EMFILE;
   if (error != 0) {
     posix.close(fd);
     errno = error;
     return -1;
   }
   return fd;
+}
+
+static inline bool may_read(const file_t *file) {
+  if (__glibc_likely((file->flags & O_ACCMODE) != O_WRONLY))
+    return true;
+  errno = EBADF;
+  return false;
+}
+
+static inline bool may_write(const file_t *file) {
+  if (__glibc_likely((file->flags & O_ACCMODE) != O_RDONLY))
+    return true;
+  errno = EBADF;
+  return false;
 }
 
 int open(const char *pathname, int flags, ...) {
@@ -192,11 +217,11 @@ int open(const char *pathname, int flags, ...) {
   }
 
 
-  fd = posix.open(pathname, flags, mode);  
-  if (fd >= 0 && flags & O_ATOMIC) {
-    PRINT("open pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
-    return take_over(fd, flags, mode);
-  }
+  if (flags & O_ATOMIC)
+    fd = take_over(posix.open, pathname, flags, mode);
+  else
+    fd = posix.open(pathname, flags, mode);
+  PRINT("open pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
   return fd;
 }
 
@@ -215,13 +240,11 @@ int open64(const char *pathname, int flags, ...) {
       HANDLE_ERROR("dlsym(open64)");
     }
   }
-  fd = posix.open64(pathname, flags, mode);
-  PRINT("open64 pathname=%s, flags=%d, fd=%d\n", pathname, flags, fd);
-    
-  if (fd >= 0 && flags & O_ATOMIC) {
-    PRINT("open64 pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
-    return take_over(fd, flags, mode);
-  }
+  if (flags & O_ATOMIC)
+    fd = take_over(posix.open64, pathname, flags, mode);
+  else
+    fd = posix.open64(pathname, flags, mode);
+  PRINT("open64 pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
   return fd;
 }
 
@@ -231,6 +254,8 @@ ssize_t read(int fd, void *buf, size_t len) {
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
+    if (!may_read(file))
+      return -1;
     MUTEX_LOCK(&file->mutex);
     PRINT("read fd=%d, pos = %lu, len=%lu\n", fd, file->pos,len);
     ret = mmio_read_mgl(file->mmio, fd, file->pos, buf, len);
@@ -251,6 +276,13 @@ ssize_t read(int fd, void *buf, size_t len) {
   return posix.read(fd, buf, len);
 }
 
+/* Writes at *POS, or at the end of a file that is open with O_APPEND, and says in *POS where the write has begun. */
+static inline ssize_t write_at(file_t *file, int fd, const void *buf, size_t len, off_t *pos) {
+  if (__glibc_unlikely(file->flags & O_APPEND))
+    return mmio_append(file->mmio, fd, pos, buf, len, file->tid);
+  return mmio_write_mgl(file->mmio, fd, *pos, buf, len, file->tid);
+}
+
 ssize_t write(int fd, const void *buf, size_t len) {
   //call_number[0]++;
   //gettimeofday(&tv_begin[0], NULL);
@@ -258,9 +290,11 @@ ssize_t write(int fd, const void *buf, size_t len) {
   ssize_t ret;
   file = get_file(fd);
   if (__glibc_likely(file != NULL)) {
+    if (!may_write(file))
+      return -1;
     MUTEX_LOCK(&file->mutex);    
     PRINT("write fd=%d, pos = %u len=%lu tid = %d\n", fd, file->pos,len,fd_table[fd]->tid);
-    ret = mmio_write_mgl(file->mmio, fd, file->pos, buf, len, fd_table[fd]->tid);
+    ret = write_at(file, fd, buf, len, &file->pos);
     //gettimeofday(&tv_end[1], NULL);
     //runtime_us[1]+=((tv_end[1].tv_sec - tv_begin[1].tv_sec) * 1000000 + tv_end[1].tv_usec - tv_begin[1].tv_usec);
     if (ret > 0)
@@ -295,6 +329,8 @@ ssize_t pread64(int fd, void *buf, size_t count, off_t pos) {
       errno = EINVAL;
       return -1;
     }
+    if (!may_read(file))
+      return -1;
     MUTEX_LOCK(&file->mutex);
     PRINT("pread64 fd=%d, pos = %lu, len=%lu\n", fd, pos,count);
     ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
@@ -327,9 +363,11 @@ ssize_t pwrite64(int fd, const void *buf, size_t count, off_t pos) {
       errno = EINVAL;
       return -1;
     }
+    if (!may_write(file))
+      return -1;
     PRINT("pwrite64 fd=%d, pos = %u len=%lu\n", fd, pos,count);
     MUTEX_LOCK(&file->mutex);    
-    ret = mmio_write_mgl(file->mmio, fd, pos, buf, count, fd_table[fd]->tid);
+    ret = write_at(file, fd, buf, count, &pos);
     MUTEX_UNLOCK(&file->mutex);    
     PRINT("end pwrite64 fd = %d tid = %d\n", fd, fd_table[fd]->tid);
     return ret;
@@ -357,6 +395,8 @@ ssize_t pread(int fd, void *buf, size_t count, off_t pos) {
       errno = EINVAL;
       return -1;
     }
+    if (!may_read(file))
+      return -1;
     MUTEX_LOCK(&file->mutex);
     ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
     MUTEX_UNLOCK(&file->mutex);
@@ -388,8 +428,10 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t pos) {
       errno = EINVAL;
       return -1;
     }
+    if (!may_write(file))
+      return -1;
     MUTEX_LOCK(&file->mutex);    
-    ret = mmio_write_mgl(file->mmio, fd, pos, buf, count, fd_table[fd]->tid);
+    ret = write_at(file, fd, buf, count, &pos);
     MUTEX_UNLOCK(&file->mutex);    
     return ret;
   }
@@ -516,6 +558,8 @@ int ftruncate(int fd, off_t length) {
   file_t *file;
   file = get_file(fd);
   if (file != NULL) {
+    if (!may_write(file))
+      return -1;
     MUTEX_LOCK(&file->mutex);
     PRINT("ftruncate length = %d", length);
     int ret = mmio_truncate(file->mmio, fd, length);
@@ -538,6 +582,8 @@ int ftruncate64(int fd, off_t length) {
   file_t *file;
   file = get_file(fd);
   if (file != NULL) {
+    if (!may_write(file))
+      return -1;
     MUTEX_LOCK(&file->mutex);
     PRINT("file size = %d\n", length);
     int ret = mmio_truncate(file->mmio, fd, length);

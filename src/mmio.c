@@ -1070,6 +1070,18 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   return ret;
 }
 
+/* Writes at the end of the file, wherever that is now, and says in *OFFSET where that was. */
+ssize_t mmio_append(mmio_t *mmio, int fd, off_t *offset, const void *buf, off_t len, unsigned long tid) {
+  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER; /* two at the same place would lose one */
+  ssize_t ret;
+
+  MUTEX_LOCK(&mutex);
+  *offset = mmio->fsize;
+  ret = mmio_write_mgl(mmio, fd, *offset, buf, len, tid);
+  MUTEX_UNLOCK(&mutex);
+  return ret;
+}
+
 /* The lowest table that has all of the range, or the one above it if the range is a whole table */
 static inline log_table_t *find_table(log_table_t *table, unsigned long offset, unsigned long len) {
   while (table->type > TABLE) {

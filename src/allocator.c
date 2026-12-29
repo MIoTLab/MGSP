@@ -492,8 +492,7 @@ static inline int get_prot(int flags) {
   return prot;
 }
 
-mmio_t *get_new_mmio(int fd, int flags, unsigned long ino,
-                     unsigned long fsize) {
+mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize) {
   mmio_t *mmio = NULL;
   void *addr;
   unsigned long len;
@@ -509,8 +508,8 @@ mmio_t *get_new_mmio(int fd, int flags, unsigned long ino,
     len = fsize;
   }
 
-  prot = get_prot(flags);
-  PRINT("flag = %d, prot = %d",flags, prot);
+  prot = get_prot(fcntl(fd, F_GETFL)); /* not what the program has asked for */
+  PRINT("prot = %d", prot);
   addr = map_file(len, prot, fd);
   PRINT("addr = %p len = %d",addr,len);
   if (__glibc_unlikely(addr == MAP_FAILED)) {
@@ -544,7 +543,7 @@ static void free_tables(log_table_t *table) {
   free_log_table(table);
 }
 
-void release_mmio(mmio_t *mmio, int flags, int fd) {
+void release_mmio(mmio_t *mmio, int fd) {
   int s;
   s = munmap(mmio->start, mmio->end - mmio->start);
   if (__glibc_unlikely(s != 0)) {
@@ -552,7 +551,7 @@ void release_mmio(mmio_t *mmio, int flags, int fd) {
   }
   PRINT("unmapped memory-mapped file");
 
-  if ((flags & O_ACCMODE) > 0) {
+  if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) {
     s = posix.ftruncate(fd, mmio->fsize);
     if (__glibc_unlikely(s != 0)) {
       HANDLE_ERROR("ftruncate");

@@ -89,6 +89,7 @@ ssize_t read_redolog(struct slist_head *entries_head, void *dst,
 
 ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len);
 ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf,off_t len, unsigned long tid);
+ssize_t mmio_append(mmio_t *mmio, int fd, off_t *offset, const void *buf, off_t len, unsigned long tid);
 
 int mmio_truncate(mmio_t *mmio, int fd, off_t length);
 void set_lock_policy(mmio_t *mmio, policy_l_t policy);
