@@ -1163,7 +1163,8 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
       unsigned long log_index2 = find_first_bit_from_index(table->bitmap_valid,PTRS_PER_TABLE,index);
       unsigned long log_index = log_index1 > log_index2 ? log_index2 : log_index1;
       PRINT("index = %lu, log_index = %lu src_offset = %lu len - ret = %lu",index, log_index, src_offset, len-ret);
-      log_len = (len - ret) > (log_index - index) * log_size ? (log_index - index) * log_size : (len - ret); 
+      log_len = (log_index - index) * log_size - (off & (log_size - 1)); /* up to the beginning of that block */
+      if (log_len > len - ret) log_len = len - ret;
       memcpy(dst, src + src_offset, log_len);
       PRINT("memcpy(%p,%p,%lu)",dst, src + src_offset, log_len);
     } else {      
