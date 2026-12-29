@@ -25,7 +25,8 @@ file_t *fd_table[MAX_FD] = {
 
 volatile bool initialized = false;
 
-static void libnvmmio_open(int fd, int flags, int mode) {
+/* 0, or the error with which open has to fail */
+static int libnvmmio_open(int fd, int flags, int mode) {
   struct stat statbuf;
   file_t *file;
   mmio_t *mmio;
@@ -43,8 +44,10 @@ static void libnvmmio_open(int fd, int flags, int mode) {
     HANDLE_ERROR("fstat");
   }
 
+  if (__glibc_unlikely((unsigned long)statbuf.st_size > TABLE_SIZE[LGD]))
+    return EFBIG; /* the tables have no room for more */
+
   ino = statbuf.st_ino;
-  
   mmio = get_mmio_hash(fd, flags, statbuf.st_dev, ino);
   PRINT("fd = %d mmio->fsize = %d",fd, mmio->fsize);
   file = (file_t *)malloc(sizeof(file_t));
@@ -62,6 +65,7 @@ static void libnvmmio_open(int fd, int flags, int mode) {
 
   PRINT("fd = %d",fd);
   fd_table[fd] = file;
+  return 0;
 }
 
 void init_fops(void) {
@@ -156,7 +160,20 @@ void init_fops(void) {
   }
 }
 
-static inline file_t *get_file(int fd) { return fd_table[fd]; }
+/* The file of MGSP that has this descriptor, or NULL: also for numbers that are none or for which there is no room here */
+static inline file_t *get_file(int fd) { return (unsigned int)fd < MAX_FD ? fd_table[fd] : NULL; }
+
+/* Takes over a file that has been opened, and returns its descriptor. If that is not possible the file is closed again. */
+static int take_over(int fd, int flags, int mode) {
+  int error = fd < MAX_FD ? libnvmmio_open(fd, flags, mode) : EMFILE;
+
+  if (error != 0) {
+    posix.close(fd);
+    errno = error;
+    return -1;
+  }
+  return fd;
+}
 
 int open(const char *pathname, int flags, ...) {
   int fd, mode = 0;
@@ -176,9 +193,9 @@ int open(const char *pathname, int flags, ...) {
 
 
   fd = posix.open(pathname, flags, mode);  
-  if (flags & O_ATOMIC) {
+  if (fd >= 0 && flags & O_ATOMIC) {
     PRINT("open pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
-    libnvmmio_open(fd, flags, mode);
+    return take_over(fd, flags, mode);
   }
   return fd;
 }
@@ -201,9 +218,9 @@ int open64(const char *pathname, int flags, ...) {
   fd = posix.open64(pathname, flags, mode);
   PRINT("open64 pathname=%s, flags=%d, fd=%d\n", pathname, flags, fd);
     
-  if (flags & O_ATOMIC) {
+  if (fd >= 0 && flags & O_ATOMIC) {
     PRINT("open64 pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
-    libnvmmio_open(fd, flags, mode);
+    return take_over(fd, flags, mode);
   }
   return fd;
 }
@@ -274,6 +291,10 @@ ssize_t pread64(int fd, void *buf, size_t count, off_t pos) {
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
+    if (__glibc_unlikely(pos < 0)) {
+      errno = EINVAL;
+      return -1;
+    }
     MUTEX_LOCK(&file->mutex);
     PRINT("pread64 fd=%d, pos = %lu, len=%lu\n", fd, pos,count);
     ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
@@ -302,6 +323,10 @@ ssize_t pwrite64(int fd, const void *buf, size_t count, off_t pos) {
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
+    if (__glibc_unlikely(pos < 0)) {
+      errno = EINVAL;
+      return -1;
+    }
     PRINT("pwrite64 fd=%d, pos = %u len=%lu\n", fd, pos,count);
     MUTEX_LOCK(&file->mutex);    
     ret = mmio_write_mgl(file->mmio, fd, pos, buf, count, fd_table[fd]->tid);
@@ -328,6 +353,10 @@ ssize_t pread(int fd, void *buf, size_t count, off_t pos) {
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
+    if (__glibc_unlikely(pos < 0)) {
+      errno = EINVAL;
+      return -1;
+    }
     MUTEX_LOCK(&file->mutex);
     ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
     MUTEX_UNLOCK(&file->mutex);
@@ -355,6 +384,10 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t pos) {
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
+    if (__glibc_unlikely(pos < 0)) {
+      errno = EINVAL;
+      return -1;
+    }
     MUTEX_LOCK(&file->mutex);    
     ret = mmio_write_mgl(file->mmio, fd, pos, buf, count, fd_table[fd]->tid);
     MUTEX_UNLOCK(&file->mutex);    
@@ -424,41 +457,27 @@ off_t lseek(int fd, off_t offset, int whence) {
     MUTEX_LOCK(&file->mutex);
     fsize = file->mmio->fsize;
 
+    /* A position behind the end is right: a write there makes the file longer. */
     switch (whence) {
       case SEEK_SET:
-        if (offset > fsize) {
-          PRINT(
-              "The requested offset exceeds the file size: filesize=%lu, "
-              "offset=%lu",
-              fsize, offset);
-        }
-        file->pos = offset;
         ret = offset;
         break;
       case SEEK_CUR:
-        if (file->pos + offset > fsize) {
-          HANDLE_ERROR(
-              "The requested offset exceeds the file size: filesize=%lu, "
-              "offset=%lu",
-              fsize, file->pos + offset);
-        }
-        file->pos += offset;
-        ret = file->pos;
+        ret = file->pos + offset;
         break;
       case SEEK_END:
-        if (fsize + offset > fsize) {
-          HANDLE_ERROR(
-              "The requested offset exceeds the file size: filesize=%lu, "
-              "offset=%lu",
-              fsize, fsize + offset);
-        }
-        file->pos = fsize + offset;
+        ret = fsize + offset;
         break;
       default:
-        HANDLE_ERROR("wrong whence");
+        ret = -1;
         break;
     }
-    ret = file->pos;
+    if (ret >= 0) {
+      file->pos = ret;
+    } else {
+      errno = EINVAL;
+      ret = -1;
+    }
 
     MUTEX_UNLOCK(&file->mutex);
     return ret;
@@ -525,14 +544,14 @@ int ftruncate64(int fd, off_t length) {
     MUTEX_UNLOCK(&file->mutex);
     return ret;
   }
-  if (__glibc_unlikely(posix.ftruncate == NULL)) {
-    posix.ftruncate = dlsym(RTLD_NEXT, "ftruncate64");
+  if (__glibc_unlikely(posix.ftruncate64 == NULL)) {
+    posix.ftruncate64 = dlsym(RTLD_NEXT, "ftruncate64");
     if (__glibc_unlikely(posix.ftruncate64 == NULL)) {
       HANDLE_ERROR("dlsym(ftruncate64)");
     }
   }
 
-  int ret = posix.ftruncate(fd, length);
+  int ret = posix.ftruncate64(fd, length);
   PRINT("ftruncate64 fd = %d length = %d, ret = %d errno = %d\n",fd,length,ret,errno);
   return ret;
 }
@@ -560,9 +579,8 @@ int __fxstat(int var, int fd, struct stat *statbuf) {
   int ret = posix.__fxstat(var, fd, statbuf);
   // modify the file size of statbuf
   PRINT("file size = %lu\n",statbuf->st_size);
-  file_t *file;
-  if (fd_table[fd] != NULL) {
-    file = fd_table[fd];
+  file_t *file = get_file(fd);
+  if (file != NULL) {
     MUTEX_LOCK(&file->mutex);
     statbuf->st_size = file->mmio->fsize;
     MUTEX_UNLOCK(&file->mutex);
@@ -583,9 +601,8 @@ int __fxstat64(int var, int fd, struct stat64 *statbuf) {
   int ret = posix.__fxstat64(var, fd, statbuf);
   // modify the file size of statbuf
   PRINT("fd = %d file size = %lu\n",fd, statbuf->st_size);
-  file_t *file;
-  if (fd_table[fd] != NULL) {
-    file = fd_table[fd];
+  file_t *file = get_file(fd);
+  if (file != NULL) {
     MUTEX_LOCK(&file->mutex);
     statbuf->st_size = file->mmio->fsize;
     MUTEX_UNLOCK(&file->mutex);
@@ -598,9 +615,9 @@ int close(int fd) {
   file_t *file;
 
   PRINT("tid = %d close fd = %d", gettid(),fd);
-  if (fd_table[fd] != NULL) {
+  file = get_file(fd);
+  if (file != NULL) {
     PRINT("close fd = %d", fd);
-    file = fd_table[fd];
     MUTEX_LOCK(&file->mutex);
     delete_mmio_hash(fd, file);
     MUTEX_UNLOCK(&file->mutex);
