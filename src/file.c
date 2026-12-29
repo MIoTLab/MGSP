@@ -29,7 +29,6 @@ static void libnvmmio_open(int fd, int flags, int mode) {
   struct stat statbuf;
   file_t *file;
   mmio_t *mmio;
-  unsigned long fsize;
   unsigned long ino;
   int s;
   if (__glibc_unlikely(posix.__fxstat == NULL)) {
@@ -45,18 +44,8 @@ static void libnvmmio_open(int fd, int flags, int mode) {
   }
 
   ino = statbuf.st_ino;
-  fsize = statbuf.st_size;
-
-  PRINT("fd = %d ino = %d fsize = %d",fd, ino, fsize);
   
-  mmio = get_mmio_hash(ino);
-  if (mmio == NULL) {
-    PRINT("fd = %d ino = %ld fsize = %ld",fd, ino, fsize);
-    mmio = get_new_mmio(fd, flags, ino, fsize);
-    mmio = put_mmio_hash(ino, mmio);
-    FLUSH(mmio,sizeof(mmio_t));
-    FENCE();
-  }
+  mmio = get_mmio_hash(fd, flags, ino);
   PRINT("fd = %d mmio->fsize = %d",fd, mmio->fsize);
   file = (file_t *)malloc(sizeof(file_t));
   if (__glibc_unlikely(file == NULL)) {

@@ -21,7 +21,9 @@ typedef struct hash_node_struct {
   struct list_head list;
 } hash_node_t;
 
-static hash_head_t file_hash[FILE_HASH_SIZE + 1] = {
+extern struct fops_struct posix;
+
+static hash_head_t file_hash[FILE_HASH_SIZE] = {
     0,
 };
 
@@ -29,30 +31,25 @@ static inline int get_hash_index(unsigned long ino) {
   return ino % FILE_HASH_SIZE;
 }
 
-void lock_hash() {
-  MUTEX_LOCK(&file_hash[FILE_HASH_SIZE].mutex);
-}
-
-void unlock_hash() {
-  MUTEX_UNLOCK(&file_hash[FILE_HASH_SIZE].mutex);
-}
-
 /*
- * Get the MMIO by inode number.
- * If there is no corresponding mmio, NULL is returned.
+ * The MMIO of a file that has just been opened, a new one if nobody else has the file open. All of this happens with the
+ * list locked: threads that open a file at the same moment must get the same MMIO, and a file that is just being closed
+ * has its length only after that.
  */
-mmio_t *get_mmio_hash(unsigned long ino) {
+mmio_t *get_mmio_hash(int fd, int flags, unsigned long ino) {
   mmio_t *mmio;
-  hash_node_t *node;
+  hash_node_t *hnode;
+  struct stat statbuf;
   int index;
+
   index = get_hash_index(ino);
   PRINT("index = %d ino = %d",index, ino);
   /* Lock the list. */
   MUTEX_LOCK(&file_hash[index].mutex);
 
   if (!list_empty(&file_hash[index].head)) {
-    LIST_FOR_EACH_ENTRY(node, &file_hash[index].head, list) {
-      mmio = (mmio_t *)node->ptr;
+    LIST_FOR_EACH_ENTRY(hnode, &file_hash[index].head, list) {
+      mmio = (mmio_t *)hnode->ptr;
       if (ino == mmio->ino) {
         mmio->ref++;
         set_lock_policy(mmio, FINELOCK);
@@ -63,39 +60,14 @@ mmio_t *get_mmio_hash(unsigned long ino) {
     }
   }
 
-  /* Unlock the list. */
-  MUTEX_UNLOCK(&file_hash[index].mutex);
-  return NULL;
-}
-
-mmio_t *put_mmio_hash(unsigned long ino, mmio_t *mmio) {
-  mmio_t *tmp_mmio;
-  hash_node_t *hnode;
-  int index;
-
-  index = get_hash_index(ino);
-
-  PRINT("index = %d ino = %d",index, ino);
-  /* Lock the list. */
-  MUTEX_LOCK(&file_hash[index].mutex);
-
-  /* First, check whether the same MMIO already exists in the list. */
-  if (!list_empty(&file_hash[index].head)) {
-    LIST_FOR_EACH_ENTRY(hnode, &file_hash[index].head, list) {
-      tmp_mmio = (mmio_t *)hnode->ptr;
-      if (ino == tmp_mmio->ino) {
-        tmp_mmio->ref++;
-        set_lock_policy(tmp_mmio, FINELOCK);
-        PRINT("tmp_mmio = %p tmp_mmio->ref = %d\n",tmp_mmio, tmp_mmio->ref);
-        /* Unlock the list. */
-        MUTEX_UNLOCK(&file_hash[index].mutex);
-        return tmp_mmio;
-      }
-    }
+  /* If the MMIO is not in the list, add a new one to the list. */
+  if (__glibc_unlikely(posix.__fxstat(_STAT_VER, fd, &statbuf) != 0)) {
+    HANDLE_ERROR("fstat");
   }
-
-  /* If the MMIO is not in the list, add the MMIO to the list. */
-  mmio->ref++;
+  mmio = get_new_mmio(fd, flags, ino, statbuf.st_size);
+  mmio->ref = 1;
+  FLUSH(mmio, sizeof(mmio_t));
+  FENCE();
   hnode = (hash_node_t *)malloc(sizeof(hash_node_t));
   if (__glibc_unlikely(hnode == NULL)) {
     HANDLE_ERROR("malloc");

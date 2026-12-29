@@ -5,10 +5,7 @@
 #include "file.h"
 
 void init_file_hash(void);
-mmio_t *get_mmio_hash(unsigned long ino);
-mmio_t *put_mmio_hash(unsigned long ino, mmio_t *mmio);
-void lock_hash();
-void unlock_hash();
+mmio_t *get_mmio_hash(int fd, int flags, unsigned long ino);
 void delete_mmio_hash(int fd, file_t *file);
 
 #endif /* LIBNVMMIO_FILE_HASH_H */
