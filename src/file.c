@@ -246,7 +246,8 @@ ssize_t write(int fd, const void *buf, size_t len) {
     ret = mmio_write_mgl(file->mmio, fd, file->pos, buf, len, fd_table[fd]->tid);
     //gettimeofday(&tv_end[1], NULL);
     //runtime_us[1]+=((tv_end[1].tv_sec - tv_begin[1].tv_sec) * 1000000 + tv_end[1].tv_usec - tv_begin[1].tv_usec);
-    file->pos += ret;    
+    if (ret > 0)
+      file->pos += ret;
     MUTEX_UNLOCK(&file->mutex);    
     //gettimeofday(&tv_end[0], NULL);
     //runtime_us[0]+=((tv_end[0].tv_sec - tv_begin[0].tv_sec) * 1000000 + tv_end[0].tv_usec - tv_begin[0].tv_usec);
@@ -395,7 +396,7 @@ int fdatasync(int fd){
   file = get_file(fd);
   if (file != NULL) {
     PRINT("fdatasync fd=%d\n", fd);
-    PRINT("mmio = %p mmio->start = %p mmio->ino = %d mmio->offset = %d", file->mmio, file->mmio->start, file->mmio->ino, file->mmio->offset);
+    PRINT("mmio = %p mmio->start = %p mmio->ino = %d", file->mmio, file->mmio->start, file->mmio->ino);
     PRINT("file=%p file_size = %d", file, file->mmio->fsize);
     return 0;
   }
@@ -419,7 +420,7 @@ off_t lseek(int fd, off_t offset, int whence) {
 
   file = get_file(fd);
   if (file != NULL) {
-    PRINT("mmio = %p mmio->start = %p mmio->ino = %d mmio->offset = %d", file->mmio, file->mmio->start, file->mmio->ino, file->mmio->offset);
+    PRINT("mmio = %p mmio->start = %p mmio->ino = %d", file->mmio, file->mmio->start, file->mmio->ino);
     MUTEX_LOCK(&file->mutex);
     fsize = file->mmio->fsize;
 
@@ -498,9 +499,9 @@ int ftruncate(int fd, off_t length) {
   if (file != NULL) {
     MUTEX_LOCK(&file->mutex);
     PRINT("ftruncate length = %d", length);
-    file->mmio->fsize = length;
+    int ret = mmio_truncate(file->mmio, fd, length);
     MUTEX_UNLOCK(&file->mutex);
-    return 0; /* the file is cut to this length when it is closed: until then it has to be as long as its mapping */
+    return ret;
   }
   if (__glibc_unlikely(posix.ftruncate == NULL)) {
     posix.ftruncate = dlsym(RTLD_NEXT, "ftruncate");
@@ -520,12 +521,9 @@ int ftruncate64(int fd, off_t length) {
   if (file != NULL) {
     MUTEX_LOCK(&file->mutex);
     PRINT("file size = %d\n", length);
-    // truncate_check(fd, file->mmio, length);
-    file->mmio->fsize = length;
-    // printf("file->mmio->fsize = %d mmap_size = %lu end - start = %lu mmio = %p mmio->start = %p\n", file->mmio->fsize, file->mmio->mmap_size, file->mmio->end - file->mmio->start, file->mmio, file->mmio->start);
-    PRINT("mmio = %p file size = %d\n", file->mmio, length);
+    int ret = mmio_truncate(file->mmio, fd, length);
     MUTEX_UNLOCK(&file->mutex);
-    return 0; /* the file is cut to this length when it is closed: until then it has to be as long as its mapping */
+    return ret;
   }
   if (__glibc_unlikely(posix.ftruncate == NULL)) {
     posix.ftruncate = dlsym(RTLD_NEXT, "ftruncate64");

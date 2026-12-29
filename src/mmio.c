@@ -106,108 +106,135 @@ void set_lock_policy(mmio_t *mmio, policy_l_t policy) {
 }
 
 /*
+ * Makes the mapping, and the file below it, long enough for END. Nobody may use them meanwhile. 0 or an error.
+ *
  * TODO: check conditions
  * 1. FS space
  * 2. RLIMIT_FSIZE
  * 3. interrupt
  */
-static void expend_mmio(mmio_t *mmio, int fd, off_t offset, size_t len) {
-  unsigned long current_len, new_len;
+static int grow(mmio_t *mmio, int fd, unsigned long end) {
+  unsigned long current_len = mmio->mmap_size, new_len = current_len;
   int s;
 
   PRINT("expend memory-mapped file: %lu", mmio->end - mmio->start);
-  bravo_read_unlock(&mmio->rwlock);
-  bravo_write_lock(&mmio->rwlock);
-  table_type_t new_skip_type;
-  while (check_expend(mmio, offset, len)) {
-    // current_len = mmio->end - mmio->start;
-    current_len = mmio->mmap_size;
-    if (current_len >= BASIC_MMAP_SIZE) {
-      new_len = current_len << 1;
-    } else {
-      new_len = BASIC_MMAP_SIZE;
-    }
+  if (end > TABLE_SIZE[LGD])
+    return EFBIG;
+  while (new_len < end)
+    new_len = new_len >= BASIC_MMAP_SIZE ? new_len << 1 : BASIC_MMAP_SIZE;
+  if (new_len > TABLE_SIZE[LGD])
+    new_len = TABLE_SIZE[LGD];
 
-    new_skip_type = get_deepest_table_type(new_len - 1);
-    log_table_t* new_skip = mmio->radixlog.lgd;
-    while (new_skip->type != new_skip_type) 
-      new_skip = new_skip->entries[0];
-    PRINT("skip->type = %d", mmio->radixlog.skip->type);
-    PRINT("bitmap = %x valid_bitmap = %x", mmio->radixlog.skip->bitmap, mmio->radixlog.skip->bitmap_valid);
-    bool exist_log = !bitmap_empty(mmio->radixlog.skip->bitmap,PTRS_PER_TABLE) || !bitmap_empty(mmio->radixlog.skip->bitmap_valid,PTRS_PER_TABLE) ;
-    PRINT("exist_log = %d",exist_log);
-    while (mmio->radixlog.skip->type != new_skip_type) {
-        mmio->radixlog.skip = mmio->radixlog.skip->parent;
-        if (exist_log) {
-          set_bit(0,mmio->radixlog.skip->bitmap); // 0 is the first bit
-          FLUSH(mmio->radixlog.skip->bitmap,1);
-        }
-    }
-    mmio->radixlog.skip = new_skip;
-
-    s = posix_fallocate(fd, 0, new_len);
-    if (__glibc_unlikely(s != 0)) {
-      HANDLE_ERROR("fallocate");
-    }
-
-    mmio->start = mremap(mmio->start, current_len, new_len, MREMAP_MAYMOVE);
-    if (__glibc_unlikely(mmio->start == MAP_FAILED)) {
-      HANDLE_ERROR("mremap");
-    }
-    mmio->end = mmio->start + new_len;
-    mmio->mmap_size = new_len;
+  s = posix_fallocate(fd, 0, new_len);
+  if (__glibc_unlikely(s != 0))
+    return s;
+  mmio->start = mremap(mmio->start, current_len, new_len, MREMAP_MAYMOVE);
+  if (__glibc_unlikely(mmio->start == MAP_FAILED)) {
+    HANDLE_ERROR("mremap");
   }
+  mmio->end = mmio->start + new_len;
+  mmio->mmap_size = new_len;
+
+  table_type_t new_skip_type = get_deepest_table_type(new_len - 1);
+  PRINT("skip->type = %d", mmio->radixlog.skip->type);
+  PRINT("bitmap = %x valid_bitmap = %x", mmio->radixlog.skip->bitmap, mmio->radixlog.skip->bitmap_valid);
+  bool exist_log = !bitmap_empty(mmio->radixlog.skip->bitmap,PTRS_PER_TABLE) || !bitmap_empty(mmio->radixlog.skip->bitmap_valid,PTRS_PER_TABLE) ;
+  PRINT("exist_log = %d",exist_log);
+  while (mmio->radixlog.skip->type != new_skip_type) {
+    mmio->radixlog.skip = mmio->radixlog.skip->parent;
+    if (exist_log) {
+      set_bit(0,mmio->radixlog.skip->bitmap); // 0 is the first bit
+      FLUSH(mmio->radixlog.skip->bitmap,1);
+    }
+  }
+  /* The next write begins above: the bit of the table where the last one has been may not be set. */
+  mmio->radixlog.prev_table = mmio->radixlog.skip;
   PRINT("expend memory-mapped file: %lu", mmio->end - mmio->start);
-  bravo_write_unlock(&mmio->rwlock);
-  bravo_read_lock(&mmio->rwlock);
+  return 0;
 }
 
-void truncate_check(int fd, mmio_t *mmio, off_t length) {
-  if (mmio->mmap_size < length) {
-      PRINT("truncate_check fd = %d, mmio->end - mmio->start = %lu, length = %lu", fd, mmio->end - mmio->start, length);
-      unsigned long current_len, new_len;
-      int s;
-      PRINT("expend memory-mapped file: %lu", mmio->end - mmio->start);
-      table_type_t new_skip_type;
-      while (check_expend(mmio, 0, length)) {
-        current_len = mmio->end - mmio->start;
-        if (current_len >= BASIC_MMAP_SIZE) {
-          new_len = current_len << 1;
-        } else {
-          new_len = BASIC_MMAP_SIZE;
-        }
-        PRINT("new_len = %lu current_len = %lu", new_len, current_len);
-        new_skip_type = get_deepest_table_type(new_len - 1);
-        log_table_t* new_skip = mmio->radixlog.lgd;
-        while (new_skip->type != new_skip_type)
-          new_skip = new_skip->entries[0];
-        PRINT("skip->type = %d", mmio->radixlog.skip->type);
-        PRINT("bitmap = %x valid_bitmap = %x", mmio->radixlog.skip->bitmap, mmio->radixlog.skip->bitmap_valid);
-        bool exist_log = !bitmap_empty(mmio->radixlog.skip->bitmap,PTRS_PER_TABLE) || !bitmap_empty(mmio->radixlog.skip->bitmap_valid,PTRS_PER_TABLE) ;
-        PRINT("exist_log = %d",exist_log);
-        while (mmio->radixlog.skip->type != new_skip_type) {
-            mmio->radixlog.skip = mmio->radixlog.skip->parent;
-            if (exist_log) {
-              set_bit(0,mmio->radixlog.skip->bitmap); // 0 is the first bit
-              FLUSH(mmio->radixlog.skip->bitmap,1);
-            }
-        }
-        mmio->radixlog.skip = new_skip;
+static int expend_mmio(mmio_t *mmio, int fd, off_t offset, size_t len) {
+  int s = 0;
 
-        s = posix_fallocate(fd, 0, new_len);
-        if (__glibc_unlikely(s != 0)) {
-          HANDLE_ERROR("fallocate");
-        }
+  bravo_read_unlock(&mmio->rwlock);
+  bravo_write_lock(&mmio->rwlock);
+  if (check_expend(mmio, offset, len))
+    s = grow(mmio, fd, offset + len);
+  bravo_write_unlock(&mmio->rwlock);
+  bravo_read_lock(&mmio->rwlock);
+  return s;
+}
 
-        mmio->start = mremap(mmio->start, current_len, new_len, MREMAP_MAYMOVE);
-        if (__glibc_unlikely(mmio->start == MAP_FAILED)) {
-          HANDLE_ERROR("mremap");
-        }
-        mmio->end = mmio->start + new_len;
-        mmio->mmap_size = new_len;
+/* Makes what has been cut off the file zero, in the file and in the logs that count. Nobody may use the file meanwhile. */
+static void clear_old_end(mmio_t *mmio) {
+  static const char zeros[PAGE_SIZE];
+  unsigned long from = mmio->fsize;
+
+  while (from < (unsigned long)mmio->old_end) {
+    log_table_t *table = mmio->radixlog.skip;
+    const unsigned long index = get_table_index(from, TABLE), offset = from & (PAGE_SIZE - 1), line = offset / MIN_SIZE;
+    unsigned long n = PAGE_SIZE;
+
+    while (table != NULL && table->type > TABLE)
+      table = table->entries[get_table_index(from, table->type)];
+    if (offset == 0) {
+      if (table != NULL) { /* the block is in the file from now on */
+        clear_bit(index, table->bitmap);
+        clear_bit(index, table->bitmap_valid);
+        FLUSH(table->bitmap_valid, BYTE_PER_LONG * 2);
       }
-  } else
-    mmio->end = mmio->start + length;
+    } else {
+      n = MIN_SIZE - offset % MIN_SIZE;
+      if (table != NULL && (test_bit(index, table->bitmap) || test_bit(index, table->bitmap_valid))) {
+        idx_entry_t *entry = table->entries[index];
+
+        if (!test_bit(index, table->bitmap) || test_bit(line, entry->bitmap))
+          NTSTORE(entry->log + offset, zeros, n);
+      }
+    }
+    NTSTORE(mmio->start + from, zeros, n);
+    from += n;
+  }
+  FENCE();
+  mmio->old_end = 0;
+}
+
+/* Would there be something else than zeros between the end of the file and OFFSET? */
+static inline bool has_old_end(mmio_t *mmio, off_t offset) {
+  return mmio->fsize < offset && mmio->fsize < mmio->old_end;
+}
+
+/*
+ * Changes the length of a file. The file itself is cut when it is closed: until then it has to be as long as its mapping.
+ * What is cut off stays there, up to old_end. It is written over, or made zero when the file becomes longer in another way.
+ */
+int mmio_truncate(mmio_t *mmio, int fd, off_t length) {
+  int s = 0;
+
+  if (length < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (length == mmio->fsize) /* as SQLite does at every checkpoint */
+    return 0;
+  bravo_write_lock(&mmio->rwlock);
+  if (length < mmio->fsize) {
+    if (mmio->old_end < mmio->fsize)
+      mmio->old_end = mmio->fsize;
+  } else {
+    if (check_expend(mmio, 0, length))
+      s = grow(mmio, fd, length);
+    if (s == 0 && has_old_end(mmio, length))
+      clear_old_end(mmio);
+  }
+  if (s == 0)
+    mmio->fsize = length;
+  bravo_write_unlock(&mmio->rwlock);
+  if (s != 0) {
+    errno = s;
+    return -1;
+  }
+  return 0;
 }
 
 void dfs_bitmap(log_table_t* table, void* dst, void* end) {
@@ -237,7 +264,8 @@ void dfs_bitmap(log_table_t* table, void* dst, void* end) {
     } else {
       idx_entry_t* entry = table->entries[index];
       if (!test_bit(index,table->bitmap)) {
-        log_size = PAGE_SIZE;
+        log_size = (unsigned long)(end - (dst + PAGE_SIZE * index));
+        log_size = PAGE_SIZE < log_size ? PAGE_SIZE : log_size;
         PRINT("ntstore(%p, %p, %lu)", dst + PAGE_SIZE * index, entry->log, log_size);
         NTSTORE(dst + PAGE_SIZE * index, entry->log, log_size);
       } else {
@@ -759,9 +787,22 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
   if (__glibc_unlikely(check_expend(mmio, offset, len))) {
     PRINT("mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld", mmio->start,mmio->end,mmio->start+offset+len,offset,len);
     // printf("mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld", mmio->start,mmio->end,mmio->start+offset+len,offset,len);
-    expend_mmio(mmio, fd, offset, len);
+    int s = expend_mmio(mmio, fd, offset, len);
+    if (__glibc_unlikely(s != 0)) {
+      bravo_read_unlock(&mmio->rwlock);
+      errno = s;
+      return -1;
+    }
     PRINT("mmio = %p mmio->start = %p mmio->end = %p", mmio, mmio->start, mmio->end);
     PRINT("mmio->start=%p mmio->end=%p mmio->start + offset + len = %p, offset=%ld len=%ld", mmio->start,mmio->end,mmio->start+offset+len,offset,len);
+  }
+  while (__glibc_unlikely(has_old_end(mmio, offset))) { /* the write leaves a hole behind the end of the file */
+    bravo_read_unlock(&mmio->rwlock);
+    bravo_write_lock(&mmio->rwlock);
+    if (has_old_end(mmio, offset))
+      clear_old_end(mmio);
+    bravo_write_unlock(&mmio->rwlock);
+    bravo_read_lock(&mmio->rwlock);
   }
   PRINT("fd = %d mmio->end - mmio->start = %ld\n", fd, mmio->end - mmio->start);
   Log* blog;
@@ -1019,8 +1060,13 @@ static inline off_t part_for_one_entry(off_t offset, off_t len) {
 ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_t len, unsigned long tid) {
   off_t ret = 0;
 
-  while (len > ret)
-    ret += write_part(mmio, fd, offset + ret, buf + ret, part_for_one_entry(offset + ret, len - ret), tid);
+  while (len > ret) {
+    ssize_t written = write_part(mmio, fd, offset + ret, buf + ret, part_for_one_entry(offset + ret, len - ret), tid);
+
+    if (written < 0)
+      return ret > 0 ? ret : -1;
+    ret += written;
+  }
   return ret;
 }
 

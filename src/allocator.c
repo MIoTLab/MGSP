@@ -438,7 +438,7 @@ static void init_mmio(void *obj) {
   mmio->start = NULL;
   mmio->end = NULL;
   mmio->ino = 0;
-  mmio->offset = 0;
+  mmio->old_end = 0;
   mmio->policy = DEFAULT_POLICY;
   mmio->policy_g = DEFAULT_RW_POLICY;
   mmio->policy_l = DEFAULT_LOCK_POLICY;
