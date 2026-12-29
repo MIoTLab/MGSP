@@ -409,8 +409,8 @@ do {                                                                            
 do {                                                                                 \
   uint8_t old_, new_;                                                                \
   do {                                                                                \
-    old_ = *lock;                                                                     \
-    if (TEST_WLOCK(lock) || TEST_FULLRLOCK(lock)) old_ = 0;                          \
+    old_ = *(volatile uint8_t *)(lock);                                               \
+    if (TEST_WLOCK(&old_) || TEST_FULLRLOCK(&old_)) old_ = 0;                         \
     new_ = old_ + 1;                                                                  \
   } while(!__sync_bool_compare_and_swap(lock, old_, new_));                           \
 } while(0)
@@ -987,111 +987,46 @@ ssize_t mmio_write_mgl(mmio_t *mmio, int fd, off_t offset, const void *buf, off_
   return (ssize_t)ret;
 }
 
-static inline bool read_lock(mmio_t *mmio, bitmap_Op_log* boplog, unsigned long* boplog_index,void* locked_entry,log_table_t** prev_table, bool is_table, unsigned long off, unsigned long len,unsigned long old_off, bool finelock) {
-  log_table_t* table;
-  if (is_table) { 
-    table = (log_table_t*)locked_entry;
-    off = off % TABLE_SIZE[table->type];
-    unsigned long next_size = TABLE_SIZE[table->type - 1];    
-    if (len < PAGE_SIZE && table->type == TABLE) {
-      off = off / next_size * next_size;
-      len = PAGE_SIZE;
-    }
-    unsigned int left_index = off / next_size;
-    unsigned int right_index = (off + len - 1) / next_size;
+/* The lowest table that has all of the range, or the one above it if the range is a whole table */
+static inline log_table_t *find_table(log_table_t *table, unsigned long offset, unsigned long len) {
+  while (table->type > TABLE) {
+    unsigned long index = get_table_index(offset, table->type);
 
-//    && (test_bit(table->index,table->parent->bitmap_valid) || !test_bit((*prev_table)->index,(*prev_table)->parent->bitmap_valid))
-    if (left_index != right_index || (left_index == right_index && len == next_size)) {
-      if ((*prev_table) != table) { // && (test_bit(table->index,table->parent->bitmap_valid) || !test_bit((*prev_table)->index,(*prev_table)->parent->bitmap_valid))
-        PRINT("prev_table = %p table = %p finelock = %d",*prev_table,table, finelock);
-        (*prev_table) = table;
-        if (!finelock) return true;
-        if (table->type != TABLE) HANDLE_ERROR("table type = %d",table->type);
-      }
-      PRINT("lock = %d",table->parent->lock[table->index]);
-      //TODO: The ref and the clear lock
-      /*
-      if (bitmap_empty(table->bitmap,PTRS_PER_TABLE) && bitmap_empty(table->bitmap_valid,PTRS_PER_TABLE) && !TEST_IWLOCK(&table->parent->lock[table->index])) {
-        PRINT("lock RLOCK");
-        //table->parent->lock[table->index] = 0;
-        lock_table(table->parent,table->index,RLOCK);
-        if (boplog[*boplog_index].locked_entry) (*boplog_index)++;
-        boplog[*boplog_index].locked_entry = table->parent;
-        boplog[*boplog_index].start = table->index;
-        boplog[*boplog_index].nbits = 1;
-        boplog[*boplog_index].type = table->type + 1;
-        //printf("lock table->type = %d\n",table->type);
-        return true;
-      }
-      */
-    }
-    bool still_is_table = table->type > TABLE; 
-    
-    if (left_index == right_index && (off % next_size || (off % next_size + len) < next_size)) {
-      lock_table(table,left_index,IRLOCK);
-      void* next_level_table;
-      if (still_is_table) 
-        next_level_table = get_table_entry(table,left_index);
-      else {
-        next_level_table = get_page_entry(table, left_index);                 
-        HANDLE_ERROR("Fine lock");
-      }
-      unsigned long new_len = len > next_size - off % next_size ? next_size - off % next_size : len;
-      return read_lock(mmio,boplog,boplog_index,next_level_table,prev_table,still_is_table,off,new_len,old_off,finelock);
-    }
-    if (table->type > TABLE) HANDLE_ERROR("table->type > TABLE");
-    if (off % next_size != 0) {
-      read_lock(mmio,boplog,boplog_index,get_table_entry(table,left_index),prev_table,still_is_table,off,next_size - off%next_size,old_off,finelock);
-      left_index++;
-    }
-    if (left_index < right_index || (left_index == right_index && off % next_size == 0 && (off+len)%next_size == 0)) {
-      PRINT("log lock table = %p li = %u ri = %u\n",table, left_index, right_index);
-      if (boplog[*boplog_index].locked_entry) (*boplog_index)++;
-      boplog[*boplog_index].locked_entry = table;
-      boplog[*boplog_index].start = left_index;
-      boplog[*boplog_index].nbits = right_index - left_index;
-      if (right_index >= left_index && (off+len)%next_size == 0) boplog[*boplog_index].nbits++;
-      boplog[*boplog_index].type = table->type;
-      if (boplog[*boplog_index].nbits<1)
-        HANDLE_ERROR("boplog[*boplog_index].nbits = %u\n",boplog[*boplog_index].nbits);
-    }
-    PRINT("left_index = %u right_index = %u (off + len) mod next_size = %lu next_size = %lu",left_index,right_index,(off+len)%next_size,next_size);
-    for (unsigned int i = left_index; i < right_index; i++) {
-      if (table->type > TABLE)
-        HANDLE_ERROR("lagre size RLock! %d",table->type);
-      lock_table(table,i,RLOCK);
-    }
-    left_index=right_index;
-    if ((off+len)%next_size == 0) {
-        lock_table(table,right_index,RLOCK);
-        PRINT("read lock table %p index = %u mode = %d lock = %d end\n",table, left_index, RLOCK, table->lock[right_index]);
-        left_index++;
-    }
-    if (right_index >= left_index) {
-      PRINT("third case");
-      if ((off + len) % next_size) {
-        unsigned long new_off = (off + len) / next_size * next_size;
-        void* next_level_table;
-        if (still_is_table) 
-          next_level_table = get_table_entry(table,left_index);
-        else {
-          next_level_table = get_page_entry(table, left_index);   
-          HANDLE_ERROR("Fine lock");
-        }
-        if (read_lock(mmio,boplog,boplog_index,next_level_table,prev_table,still_is_table,new_off, off + len - new_off,old_off,finelock))
-          return true;
-      }
-    }
-  } else {
-    PRINT("lock_entry end %lu",*boplog_index);
+    if (index != get_table_index(offset + len - 1, table->type) || len == TABLE_SIZE[NEXT_TABLE_TYPE(table->type)])
+      break;
+    lock_table(table, index, IRLOCK);
+    table = get_table_entry(table, index);
   }
-  PRINT("read lock end");
-  return false;
-} 
+  return table;
+}
 
 /*
-  TODO: dst of prev_table 
-*/
+ * Locks all blocks of a range for reading, in the order in which a write locks its blocks, or releases them. A table that
+ * is not there yet is made, so that a write that needs it has to wait.
+ */
+static void lock_blocks(mmio_t *mmio, unsigned long offset, unsigned long len, bool lock) {
+  const unsigned long end = offset + len;
+
+  offset -= offset % PAGE_SIZE;
+  while (offset < end) {
+    log_table_t *table = mmio->radixlog.skip;
+
+    while (table->type > TABLE) {
+      unsigned long index = get_table_index(offset, table->type);
+      log_table_t *next = table->entries[index];
+
+      table = next != NULL ? next : get_table_entry(table, index);
+    }
+    for (unsigned long index = get_table_index(offset, TABLE); index < PTRS_PER_TABLE && offset < end; index++) {
+      if (lock)
+        SET_READLOCK(&table->lock[index]);
+      else
+        CLEAN_READLOCK(&table->lock[index]);
+      offset += PAGE_SIZE;
+    }
+  }
+}
+
 ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len) {
   /*
    * Acquire the reader-locks of the mmio.
@@ -1115,35 +1050,24 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
    * Perform the read
    */                     
   PRINT("mmio_read_mgl start fd = %d", fd);
-  bitmap_Op_log boplog[MAX_BITMAP_NUMBER];
-  log_table_t *prev_table, *old_prev = NULL;
-  unsigned long boplog_index = 0;
-  bool finelock = (mmio->policy_l == FINELOCK),readopt = (mmio->policy_g == READOPT);
-  if (!finelock) {
-    PRINT("read lock start mmio->lock = %d", mmio->lock);
+  log_table_t *prev_table = NULL;
+  bool finelock = (mmio->policy_l == FINELOCK);
+  if (finelock)
+    lock_blocks(mmio, offset, len, true);
+  else
     SET_READLOCK(&mmio->lock);
-  } else {
-    while (mmio->lock) PRINT("lock = %d\n");
-    for (int i = 0; i < MAX_BITMAP_NUMBER; i++) boplog[i].locked_entry = NULL;
-  }
-  if (!readopt || finelock) {
+  /* Asked for with the locks held: the policy has changed before the first write that is not in the file as well. */
+  bool readopt = (mmio->policy_g == READOPT);
+  if (!readopt) {
     prev_table = mmio->radixlog.prev_table;
-    old_prev = prev_table;
     PRINT("fd = %d prev_table = %p prev_table->type = %d",fd, prev_table, prev_table->type);
     if (prev_table->offset <= (unsigned long)offset && prev_table->offset + TABLE_SIZE[prev_table->type] >= (unsigned long)(offset + len)) {
       PRINT("use prev_table offset = %d", offset);
-      if (finelock)read_lock(mmio,boplog,&boplog_index,(void*)prev_table,&prev_table,true,offset%TABLE_SIZE[prev_table->type],len,offset, finelock);                                                                                              
+    } else if (prev_table->index!=63 && prev_table->offset + TABLE_SIZE[prev_table->type] <= (unsigned long)offset && prev_table->offset + 2 * TABLE_SIZE[prev_table->type] >= (unsigned long)(offset + len)) {
+      prev_table = get_table_entry(prev_table->parent,prev_table->index + 1);
     } else {
-      if (prev_table->index!=63 && prev_table->offset + TABLE_SIZE[prev_table->type] <= (unsigned long)offset && prev_table->offset + 2 * TABLE_SIZE[prev_table->type] >= (unsigned long)(offset + len)) {
-        log_table_t* next = get_table_entry(prev_table->parent,prev_table->index + 1);
-        if (finelock) lock_table(next->parent,next->index,IRLOCK);
-        prev_table = next;
-        if (finelock) read_lock(mmio,boplog,&boplog_index,(void*)prev_table,&prev_table,true,offset%TABLE_SIZE[prev_table->type],len,offset,finelock);     
-     } else {
-        PRINT("research old prev_table = %p prev_table->type = %d finelock = %d",prev_table, prev_table->type, finelock);
-        read_lock(mmio,boplog,&boplog_index,(void*)mmio->radixlog.skip,&prev_table,true,offset,len,offset,finelock);
-        PRINT("new prev_table = %p prev_table->type = %d prev_table->offset = %d",prev_table, prev_table->type, prev_table->offset);
-      }
+      prev_table = find_table(mmio->radixlog.skip, offset, len);
+      PRINT("new prev_table = %p prev_table->type = %d prev_table->offset = %d",prev_table, prev_table->type, prev_table->offset);
     }
   }
 
@@ -1299,30 +1223,12 @@ ssize_t mmio_read_mgl(mmio_t *mmio, int fd, off_t offset, void *buf, size_t len)
     mmio->read++;
     mmio->read_size += len;
   //}
-  if (!finelock) {
-    PRINT("read unlock start mmio->lock = %d", mmio->lock);
+  if (finelock)
+    lock_blocks(mmio, offset, len, false);
+  else
     CLEAN_READLOCK(&mmio->lock);
-    PRINT("unlock done");
-  } else {
-    if (old_prev!=NULL && old_prev!=prev_table)
-      __sync_bool_compare_and_swap(&mmio->radixlog.prev_table,old_prev,prev_table);
-    PRINT("boplog_index  = %d\n",boplog_index);
-    for (unsigned long i = 0; i <= boplog_index; i++) {
-      PRINT("i = %ld start = %d, nbits = %d",i, boplog[i].start,boplog[i].nbits);
-      log_table_t* table = (log_table_t*)(boplog[i].locked_entry);
-      PRINT("table = %p start = %u end = %u",table,boplog[i].start,boplog[i].start + boplog[i].nbits);
-      if (boplog[i].type >= TABLE) {
-        for (unsigned int j = boplog[i].start; j < boplog[i].start + boplog[i].nbits; j++) {
-          CLEAN_READLOCK(&(table->lock[j]));
-        }
-      } else  {
-        CLEAN_READLOCK(&(table->lock[boplog[i].start]));
-      }
-    }
-    if (mmio->ref == 1) {
-      mmio->policy_l = FILELOCK;
-    }
-  }  
+  if (finelock && mmio->ref == 1)
+    mmio->policy_l = FILELOCK;
  /*
    * Release the reader-lock of the mmio.
    */
