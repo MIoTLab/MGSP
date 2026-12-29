@@ -1023,16 +1023,14 @@ static ssize_t write_part(mmio_t *mmio, int fd, off_t offset, const void *buf, o
    * Release all writer-locks.
    */
   PRINT("mmio->write = %d mmio->read = %d",mmio->write,mmio->read);
-  if (mmio->write == 100) {
+  if (mmio->policy_g == READOPT && mmio->write >= 100) { /* threads count together, and none may see it at exactly 100 */
     //int write_size = (1.0 * mmio->write_size / mmio->write);
     //int size = ceil(log(write_size)/log(2));
     //int size = ceil(log2((1.0 * mmio->write_size / mmio->write)));
     //double thres = size > 10 ? 1 - (size - 10) * 0.1 : 1; 
-    if (mmio->policy_g == READOPT) { // && mmio->read == 0
-      //PRINT("thres = %f", thres);
-      mmio->policy_g = WRITEOPT;
-      PRINT("change to write opt");
-    }
+    //PRINT("thres = %f", thres);
+    mmio->policy_g = WRITEOPT;
+    PRINT("change to write opt");
   }
   bravo_read_unlock(&mmio->rwlock);
   return (ssize_t)ret;
