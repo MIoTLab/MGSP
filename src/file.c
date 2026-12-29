@@ -27,10 +27,99 @@ volatile bool initialized = false;
 static bool is_child = false; /* made by fork, and has not opened a file for MGSP yet */
 static pthread_mutex_t first_open = PTHREAD_MUTEX_INITIALIZER; /* in a child */
 
+/*
+ * When the program ends its files are written back, see finish_files. Other threads finish the calls that they have begun, and
+ * wait with others until all files are the kernel's.
+ */
+static int begun = 0; /* a thread is or was in finish_files, */
+static pthread_t ending_thread; /* this one, */
+static volatile bool ending = false; /* and others must not begin anything, */
+static volatile bool finished = false; /* until it is done */
+static int changing = 0; /* so many threads are opening or closing a file for MGSP just now, */
+static __thread volatile bool changing_here = false; /* and this is one of them. */
+static __thread sigset_t signals; /* Its signals wait meanwhile. */
+
+/*
+ * A call on a file that a thread is in. The handler of a signal may use files too, so there can be several: INSIDE is the last
+ * one, and OUTER leads to the one that it has interrupted. A call is there before it has the mutex and until it has given it back,
+ * for a signal can come at any place. Every call uses INSIDE, so without a function.
+ */
+typedef struct call_struct {
+  file_t *volatile file;
+  struct call_struct *volatile outer;
+  volatile bool locked; /* for sure */
+} call_t;
+static __thread __attribute__((tls_model("initial-exec"))) call_t *volatile inside = NULL;
+
+static inline bool is_too_late(void) {
+  return __glibc_unlikely(ending) && !pthread_equal(ending_thread, pthread_self());
+}
+
+static void wait_for_end(void) {
+  while (!finished)
+    usleep(1000);
+}
+
+static inline void unlock_file(call_t *here) {
+  here->locked = false;
+  MUTEX_UNLOCK(&here->file->mutex);
+  inside = here->outer;
+}
+
+/* False if another thread has ended the program: the file is the kernel's now, and FD_TABLE has it no longer. */
+static inline bool lock_file(call_t *here, file_t *file) {
+  here->file = file;
+  here->outer = inside;
+  here->locked = false;
+  inside = here;
+  MUTEX_LOCK(&file->mutex);
+  here->locked = true;
+  if (__glibc_unlikely(is_too_late() && !changing_here)) {
+    unlock_file(here);
+    wait_for_end();
+    return false;
+  }
+  return true;
+}
+
+/* Is this the handler of a signal that has interrupted a call on the same file? It would wait for itself. */
+static inline bool is_interrupted(unsigned long dev, unsigned long ino) {
+  for (const call_t *call = inside; __glibc_unlikely(call != NULL); call = call->outer)
+    if (call->file->mmio->ino == ino && call->file->mmio->dev == dev) {
+      errno = EDEADLK;
+      return true;
+    }
+  return false;
+}
+
+/* False if the program is ending, as above */
+static bool begin_change(void) {
+  hold_signals(&signals);
+  __sync_fetch_and_add(&changing, 1);
+  if (__glibc_unlikely(ending)) {
+    __sync_fetch_and_sub(&changing, 1);
+    let_signals(&signals);
+    if (is_too_late())
+      wait_for_end();
+    return false;
+  }
+  changing_here = true;
+  return true;
+}
+
+static void end_change(void) {
+  changing_here = false;
+  __sync_fetch_and_sub(&changing, 1);
+  let_signals(&signals);
+}
+
 /* Runs in a child after fork. It has the descriptors, but the files and their logs are its parent's: here they belong to the kernel. */
 static void forget_parent(void) {
   memset(fd_table, 0, sizeof(fd_table));
+  inside = NULL;
   /* There is only this thread now, and what others were just doing in the parent does not go on here. */
+  changing = begun = 0;
+  changing_here = ending = finished = false;
   first_open = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
   forget_lists();
   forget_tables();
@@ -69,6 +158,8 @@ static int libnvmmio_open(int fd, int flags, int mode) {
     return 0; /* there is nothing to map, and nobody can write: the kernel says that it is empty */
 
   ino = statbuf.st_ino;
+  if (is_interrupted(statbuf.st_dev, ino))
+    return errno;
   mmio = get_mmio_hash(fd, statbuf.st_dev, ino, flags & O_TRUNC);
   if (__glibc_unlikely(mmio == NULL))
     return errno;
@@ -166,10 +257,14 @@ void init_fops(void) {
   if (__glibc_unlikely(posix.close == NULL)) {
     HANDLE_ERROR("dlsym(close)");
   }
+
+  posix.exit = dlsym(RTLD_NEXT, "exit");
 }
 
 /* The file of MGSP that has this descriptor, or NULL: also for numbers that are none or for which there is no room here */
 static inline file_t *get_file(int fd) { return (unsigned int)fd < MAX_FD ? fd_table[fd] : NULL; }
+
+#define NOT_REGULAR (-2)
 
 /*
  * Opens a file for MGSP and returns the descriptor or -1. All descriptors of a file share one mapping, so the file is opened
@@ -186,9 +281,8 @@ static int take_over(int (*open_)(const char *pathname, int flags, ...), const c
   if (fd < 0)
     return -1;
   if (__glibc_unlikely(kernel_fstat(fd, &statbuf) == 0 && !S_ISREG(statbuf.st_mode))) {
-    /* A device, a pipe or a directory is the kernel's, opened just as the program wants it. */
     posix.close(fd);
-    return open_(pathname, flags, mode);
+    return NOT_REGULAR;
   }
   error = fd < MAX_FD ? libnvmmio_open(fd, flags, mode) : EMFILE;
   if (error != 0) {
@@ -199,16 +293,28 @@ static int take_over(int (*open_)(const char *pathname, int flags, ...), const c
   return fd;
 }
 
+static int open_file(int (*open_)(const char *pathname, int flags, ...), const char *pathname, int flags, int mode) {
+  if (flags & O_ATOMIC && begin_change()) {
+    int fd = take_over(open_, pathname, flags, mode);
+
+    end_change();
+    if (fd != NOT_REGULAR)
+      return fd;
+  }
+  /* A device, a pipe or a directory is the kernel's too, opened just as the program wants it. That may take long. */
+  return open_(pathname, flags, mode);
+}
+
 static inline bool may_read(const file_t *file) {
   if (__glibc_likely((file->flags & O_ACCMODE) != O_WRONLY))
-    return true;
+    return !is_interrupted(file->mmio->dev, file->mmio->ino);
   errno = EBADF;
   return false;
 }
 
 static inline bool may_write(const file_t *file) {
   if (__glibc_likely((file->flags & O_ACCMODE) != O_RDONLY))
-    return true;
+    return !is_interrupted(file->mmio->dev, file->mmio->ino);
   errno = EBADF;
   return false;
 }
@@ -233,10 +339,7 @@ int open(const char *pathname, int flags, ...) {
   }
 
 
-  if (flags & O_ATOMIC)
-    fd = take_over(posix.open, pathname, flags, mode);
-  else
-    fd = posix.open(pathname, flags, mode);
+  fd = open_file(posix.open, pathname, flags, mode);
   PRINT("open pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
   return fd;
 }
@@ -256,28 +359,27 @@ int open64(const char *pathname, int flags, ...) {
       HANDLE_ERROR("dlsym(open64)");
     }
   }
-  if (flags & O_ATOMIC)
-    fd = take_over(posix.open64, pathname, flags, mode);
-  else
-    fd = posix.open64(pathname, flags, mode);
+  fd = open_file(posix.open64, pathname, flags, mode);
   PRINT("open64 pathname=%s, flags=%d, fd=%d tid = %d atomic = %d", pathname, flags, fd, gettid(), flags & O_ATOMIC);
   return fd;
 }
 
 ssize_t read(int fd, void *buf, size_t len) {
   file_t *file;
+  call_t here;
   ssize_t ret;
   file = get_file(fd);
 
   if (__glibc_likely(file != NULL)) {
     if (!may_read(file))
       return -1;
-    MUTEX_LOCK(&file->mutex);
+    if (!lock_file(&here, file))
+      return posix.read(fd, buf, len);
     PRINT("read fd=%d, pos = %lu, len=%lu\n", fd, file->pos,len);
     ret = mmio_read_mgl(file->mmio, fd, file->pos, buf, len);
     file->pos += ret;
     PRINT("read end fd=%d, pos = %lu, len=%lu\n", fd, file->pos,len);
-    MUTEX_UNLOCK(&file->mutex);
+    unlock_file(&here);
 
     return ret;
   }
@@ -303,19 +405,21 @@ ssize_t write(int fd, const void *buf, size_t len) {
   //call_number[0]++;
   //gettimeofday(&tv_begin[0], NULL);
   file_t *file;
+  call_t here;
   ssize_t ret;
   file = get_file(fd);
   if (__glibc_likely(file != NULL)) {
     if (!may_write(file))
       return -1;
-    MUTEX_LOCK(&file->mutex);    
+    if (!lock_file(&here, file))
+      return posix.write(fd, buf, len);
     PRINT("write fd=%d, pos = %u len=%lu tid = %d\n", fd, file->pos,len,fd_table[fd]->tid);
     ret = write_at(file, fd, buf, len, &file->pos);
     //gettimeofday(&tv_end[1], NULL);
     //runtime_us[1]+=((tv_end[1].tv_sec - tv_begin[1].tv_sec) * 1000000 + tv_end[1].tv_usec - tv_begin[1].tv_usec);
     if (ret > 0)
       file->pos += ret;
-    MUTEX_UNLOCK(&file->mutex);    
+    unlock_file(&here);    
     //gettimeofday(&tv_end[0], NULL);
     //runtime_us[0]+=((tv_end[0].tv_sec - tv_begin[0].tv_sec) * 1000000 + tv_end[0].tv_usec - tv_begin[0].tv_usec);
     PRINT("endwrite fd = %d tid = %d\n", fd, fd_table[fd]->tid);
@@ -337,6 +441,7 @@ ssize_t pread64(int fd, void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
+  call_t here;
   ssize_t ret;
   file = get_file(fd);
 
@@ -347,10 +452,11 @@ ssize_t pread64(int fd, void *buf, size_t count, off_t pos) {
     }
     if (!may_read(file))
       return -1;
-    MUTEX_LOCK(&file->mutex);
+    if (!lock_file(&here, file))
+      return posix.pread64(fd, buf, count, pos);
     PRINT("pread64 fd=%d, pos = %lu, len=%lu\n", fd, pos,count);
     ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
-    MUTEX_UNLOCK(&file->mutex);
+    unlock_file(&here);
 
     return ret;
   }
@@ -370,6 +476,7 @@ ssize_t pwrite64(int fd, const void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
+  call_t here;
   ssize_t ret;
 
   file = get_file(fd);
@@ -382,9 +489,10 @@ ssize_t pwrite64(int fd, const void *buf, size_t count, off_t pos) {
     if (!may_write(file))
       return -1;
     PRINT("pwrite64 fd=%d, pos = %u len=%lu\n", fd, pos,count);
-    MUTEX_LOCK(&file->mutex);    
+    if (!lock_file(&here, file))
+      return posix.pwrite64(fd, buf, count, pos);
     ret = write_at(file, fd, buf, count, &pos);
-    MUTEX_UNLOCK(&file->mutex);    
+    unlock_file(&here);    
     PRINT("end pwrite64 fd = %d tid = %d\n", fd, fd_table[fd]->tid);
     return ret;
   }
@@ -403,6 +511,7 @@ ssize_t pread(int fd, void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
+  call_t here;
   ssize_t ret;
   file = get_file(fd);
 
@@ -413,9 +522,10 @@ ssize_t pread(int fd, void *buf, size_t count, off_t pos) {
     }
     if (!may_read(file))
       return -1;
-    MUTEX_LOCK(&file->mutex);
+    if (!lock_file(&here, file))
+      return posix.pread(fd, buf, count, pos);
     ret = mmio_read_mgl(file->mmio, fd, pos, buf, count);
-    MUTEX_UNLOCK(&file->mutex);
+    unlock_file(&here);
 
     return ret;
   }
@@ -435,6 +545,7 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t pos) {
   PRINT("call");
 
   file_t *file;
+  call_t here;
   ssize_t ret;
 
   file = get_file(fd);
@@ -446,9 +557,10 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t pos) {
     }
     if (!may_write(file))
       return -1;
-    MUTEX_LOCK(&file->mutex);    
+    if (!lock_file(&here, file))
+      return posix.pwrite(fd, buf, count, pos);
     ret = write_at(file, fd, buf, count, &pos);
-    MUTEX_UNLOCK(&file->mutex);    
+    unlock_file(&here);    
     return ret;
   }
 
@@ -540,6 +652,7 @@ int fdatasync(int fd){
 
 off_t lseek(int fd, off_t offset, int whence) {
   file_t *file;
+  call_t here;
   off_t ret;
   off_t fsize;
 
@@ -548,7 +661,10 @@ off_t lseek(int fd, off_t offset, int whence) {
   file = get_file(fd);
   if (file != NULL) {
     PRINT("mmio = %p mmio->start = %p mmio->ino = %d", file->mmio, file->mmio->start, file->mmio->ino);
-    MUTEX_LOCK(&file->mutex);
+    if (is_interrupted(file->mmio->dev, file->mmio->ino))
+      return -1;
+    if (!lock_file(&here, file))
+      return posix.lseek(fd, offset, whence);
     fsize = file->mmio->fsize;
 
     /* A position behind the end is right: a write there makes the file longer. */
@@ -573,7 +689,7 @@ off_t lseek(int fd, off_t offset, int whence) {
       ret = -1;
     }
 
-    MUTEX_UNLOCK(&file->mutex);
+    unlock_file(&here);
     return ret;
   }
 
@@ -608,14 +724,16 @@ int truncate(const char *path, off_t length) {
 int ftruncate(int fd, off_t length) {
   PRINT("ftruncate fd = %d length = %d\n",fd,length);
   file_t *file;
+  call_t here;
   file = get_file(fd);
   if (file != NULL) {
     if (!may_write(file))
       return -1;
-    MUTEX_LOCK(&file->mutex);
+    if (!lock_file(&here, file))
+      return posix.ftruncate(fd, length);
     PRINT("ftruncate length = %d", length);
     int ret = mmio_truncate(file->mmio, fd, length);
-    MUTEX_UNLOCK(&file->mutex);
+    unlock_file(&here);
     return ret;
   }
   if (__glibc_unlikely(posix.ftruncate == NULL)) {
@@ -632,14 +750,16 @@ int ftruncate(int fd, off_t length) {
 int ftruncate64(int fd, off_t length) {
   PRINT("ftruncate64 fd = %d length = %d\n",fd,length);
   file_t *file;
+  call_t here;
   file = get_file(fd);
   if (file != NULL) {
     if (!may_write(file))
       return -1;
-    MUTEX_LOCK(&file->mutex);
+    if (!lock_file(&here, file))
+      return posix.ftruncate64(fd, length);
     PRINT("file size = %d\n", length);
     int ret = mmio_truncate(file->mmio, fd, length);
-    MUTEX_UNLOCK(&file->mutex);
+    unlock_file(&here);
     return ret;
   }
   if (__glibc_unlikely(posix.ftruncate64 == NULL)) {
@@ -668,13 +788,22 @@ int kernel_fstat(int fd, struct stat *statbuf) {
 
 /* The same, but a file of MGSP has the length that the program has given it */
 int fstat(int fd, struct stat *statbuf) {
-  int ret = kernel_fstat(fd, statbuf);
   file_t *file = get_file(fd);
-  if (ret == 0 && file != NULL) {
-    MUTEX_LOCK(&file->mutex);
-    statbuf->st_size = file->mmio->fsize;
-    MUTEX_UNLOCK(&file->mutex);
-  }
+  call_t here;
+  off_t length;
+  int ret;
+
+  if (file == NULL)
+    return kernel_fstat(fd, statbuf);
+  if (is_interrupted(file->mmio->dev, file->mmio->ino))
+    return -1;
+  if (!lock_file(&here, file))
+    return kernel_fstat(fd, statbuf);
+  length = file->mmio->fsize;
+  unlock_file(&here);
+  ret = kernel_fstat(fd, statbuf);
+  if (ret == 0)
+    statbuf->st_size = length;
   return ret;
 }
 
@@ -693,18 +822,22 @@ int __fxstat64(int ver, int fd, struct stat64 *statbuf) {
 
 int close(int fd) {
   file_t *file;
+  call_t here;
 
   PRINT("tid = %d close fd = %d", gettid(),fd);
   file = get_file(fd);
-  if (file != NULL && has_own_logs()) { /* a child made with vfork has the memory of its parent, and closes only its descriptor */
+  if (file != NULL && is_interrupted(file->mmio->dev, file->mmio->ino))
+    return -1;
+  if (file != NULL && has_own_logs() && begin_change()) { /* a child made with vfork has the memory of its parent, and closes only its descriptor */
     PRINT("close fd = %d", fd);
-    MUTEX_LOCK(&file->mutex);
+    lock_file(&here, file);
     delete_mmio_hash(fd, file);
-    MUTEX_UNLOCK(&file->mutex);
+    unlock_file(&here);
     PRINT("Free file fd = %d", fd);
-    free(file);
-    
     fd_table[fd] = NULL;
+    if (__glibc_likely(!ending)) /* else finish_files may have a look at it */
+      free(file);
+    end_change();
 #ifdef Profile
   printf("close total_write_size = %lld total_flush_size = %llu total_fence_number = %lld\n", total_write_size, total_flush_size, total_fence_num);
   total_write_size = 0;
@@ -725,36 +858,98 @@ int close(int fd) {
 }
 
 /*
- * At the end of the program: the files that are still open are written back and cut to their length, as close does it. After
- * that their descriptors are the kernel's, for what other destructors may still do with them. The mutexes stay locked: a
- * thread that has been about to use a file waits until the process is gone.
+ * At the end of the program: the files that are still open are written back and cut to their length, as close does it, and the
+ * logs are deleted. After that all descriptors are the kernel's, for what other threads and destructors still do with them.
+ *
+ * Other threads have PATIENCE milliseconds to finish what they have begun. One that does not may wait for a lock that this
+ * thread has, see exit, and would do so for ever. Its file is written back all the same.
  */
-void finish_files(void) {
-  static file_t *mine[MAX_FD];
+static void finish_files(int patience) {
+  static bool locked[MAX_FD];
+  sigset_t before;
+  bool first;
 
+  hold_signals(&before);
+  first = !__sync_lock_test_and_set(&begun, 1);
+  if (first) {
+    ending_thread = pthread_self();
+    __sync_synchronize();
+    ending = true;
+    __sync_synchronize();
+  }
+  /* This thread does not go on with what it was doing. */
+  for (; inside != NULL; inside = inside->outer)
+    if (inside->locked)
+      MUTEX_UNLOCK(&inside->file->mutex);
+  if (changing_here) {
+    changing_here = false;
+    before = signals;
+    __sync_fetch_and_sub(&changing, 1);
+  }
+  if (!first) {
+    if (!ending || is_too_late())
+      wait_for_end();
+    let_signals(&before);
+    return;
+  }
+
+  while (__atomic_load_n(&changing, __ATOMIC_SEQ_CST) > 0 && patience-- > 0)
+    usleep(1000);
   for (int fd = 0; fd < MAX_FD; fd++) {
     file_t *file = fd_table[fd];
 
-    for (int i = 0; file != NULL && mine[fd] == NULL && i < 1000; i++) {
-      if (pthread_mutex_trylock(&file->mutex) != 0) {
-        usleep(1000);
-        continue;
-      }
-      mine[fd] = file;
-      file->mmio->ref--;
-    }
-    if (file != NULL && mine[fd] == NULL)
-      fprintf(stderr, "MGSP: descriptor %d is in use, its file is not written back\n", fd);
+    /* 10 milliseconds in any case, for a thread that is not to blame that the others were waited for */
+    for (int tries = 0; file != NULL && !(locked[fd] = pthread_mutex_trylock(&file->mutex) == 0) && (patience-- > 0 || tries < 10); tries++)
+      usleep(1000);
+  }
+  stop_releasing();
+
+  /* All contents first: where a thread still writes behind the end, it ends the program as soon as that file is cut. */
+  for (int fd = 0; fd < MAX_FD; fd++) {
+    file_t *file = fd_table[fd];
+
+    if (file != NULL && file->mmio->ino != 0)
+      _checkpoint_mmio(file->mmio);
   }
   for (int fd = 0; fd < MAX_FD; fd++) {
-    if (mine[fd] == NULL || mine[fd]->mmio->ref != 0)
+    file_t *file = fd_table[fd];
+
+    if (file == NULL)
       continue;
-    if (mine[fd]->mmio->ino != 0)
-      write_back_mmio(mine[fd]->mmio, fd);
-    mine[fd]->mmio->ino = 0; /* once for every file */
-    posix.lseek(fd, mine[fd]->pos, SEEK_SET);
+    if (file->mmio->ino != 0)
+      write_back_mmio(file->mmio, fd);
+    posix.lseek(fd, file->pos, SEEK_SET);
     fd_table[fd] = NULL;
+    if (locked[fd])
+      MUTEX_UNLOCK(&file->mutex);
   }
+  remove_logs();
+  finished = true;
+  let_signals(&before);
+}
+
+/*
+ * A program can end in the middle of a call on a file: in the handler of a signal that has interrupted it, or after an error in
+ * MGSP. Then this thread has locks that nobody gets any more, and the files are written back before anything else of the
+ * program runs. And if another thread is just doing that this one waits.
+ */
+void exit(int status) {
+  if (__glibc_unlikely(posix.exit == NULL))
+    posix.exit = dlsym(RTLD_NEXT, "exit");
+  if ((inside != NULL || changing_here || begun) && has_own_logs())
+    finish_files(1000);
+  posix.exit(status);
+  _exit(status); /* it does not come here, but the compiler cannot know that */
+}
+
+/*
+ * Runs twice when the program ends: after the functions that it has given to atexit itself, and as a destructor. If two threads
+ * end the program at the same time, a glibc before 2.41 lets the second one go on while the first is in here. The second one
+ * comes to the destructor then and waits, or it would end the process.
+ */
+static void __attribute__((destructor)) unload_libnvmmio(void) {
+  if (has_own_logs()) /* else this is a child, and the files and the logs are its parent's */
+    finish_files(5000);
 }
 
 static void init_libnvmmio(void) {
@@ -763,6 +958,9 @@ static void init_libnvmmio(void) {
   init_file_hash();
   if (__glibc_unlikely(pthread_atfork(NULL, NULL, forget_parent) != 0)) {
     HANDLE_ERROR("pthread_atfork");
+  }
+  if (__glibc_unlikely(atexit(unload_libnvmmio) != 0)) {
+    HANDLE_ERROR("atexit");
   }
 }
 

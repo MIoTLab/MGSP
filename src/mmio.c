@@ -105,6 +105,7 @@ static int grow(mmio_t *mmio, int fd, unsigned long end) {
   const unsigned long most = get_max_length();
   unsigned long current_len = mmio->mmap_size, new_len = current_len, least;
   void *addr = MAP_FAILED;
+  sigset_t before;
   int s;
 
   PRINT("expend memory-mapped file: %lu", mmio->end - mmio->start);
@@ -118,6 +119,7 @@ static int grow(mmio_t *mmio, int fd, unsigned long end) {
   if (least > new_len)
     least = new_len;
 
+  hold_signals(&before);
   fd = descriptor_for_writing(mmio, fd);
   s = posix_fallocate(fd, 0, new_len);
   if (s == ENOSPC) { /* then no more than this write needs */
@@ -133,6 +135,7 @@ static int grow(mmio_t *mmio, int fd, unsigned long end) {
   if (__glibc_unlikely(s != 0)) {
     if (posix.ftruncate(fd, current_len) != 0)
       PRINT("ftruncate");
+    let_signals(&before);
     return s;
   }
   mmio->start = addr;
@@ -154,6 +157,7 @@ static int grow(mmio_t *mmio, int fd, unsigned long end) {
   /* The next write begins above: the bit of the table where the last one has been may not be set. */
   mmio->radixlog.prev_table = mmio->radixlog.skip;
   PRINT("expend memory-mapped file: %lu", mmio->end - mmio->start);
+  let_signals(&before);
   return 0;
 }
 

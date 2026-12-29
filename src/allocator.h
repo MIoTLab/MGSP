@@ -26,6 +26,7 @@ typedef struct freelist_struct {
 void init_allocator(void);
 void forget_lists(void);
 bool has_own_logs(void);
+void remove_logs(void);
 
 mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize);
 int descriptor_for_writing(mmio_t *mmio, int fd);
@@ -33,6 +34,7 @@ int allow_writing(mmio_t *mmio, int fd);
 unsigned long get_max_length(void);
 void write_back_mmio(mmio_t *mmio, int fd);
 void release_mmio(mmio_t *mmio, int fd);
+void stop_releasing(void);
 
 log_table_t *alloc_log_table(table_type_t type);
 void free_log_table(log_table_t *table);

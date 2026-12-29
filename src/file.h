@@ -22,7 +22,6 @@ typedef struct file_struct {
 } file_t;
 
 int kernel_fstat(int fd, struct stat *statbuf);
-void finish_files(void);
 
 struct fops_struct {
   int (*open)(const char *pathname, int flags, ...);
@@ -42,6 +41,7 @@ struct fops_struct {
   int (*fstat)(int fd, struct stat *statbuf);
   int (*__fxstat)(int ver, int fd, struct stat *statbuf);
   int (*close)(int fd);
+  void (*exit)(int status);
 };
 
 #endif /* LIBNVMMIO_FOPS_H */
