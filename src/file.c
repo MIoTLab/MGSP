@@ -213,9 +213,12 @@ static inline bool may_write(const file_t *file) {
   return false;
 }
 
+/* Is there a third argument, the mode of a new file? */
+static inline bool has_mode(int flags) { return flags & O_CREAT || (flags & O_TMPFILE) == O_TMPFILE; }
+
 int open(const char *pathname, int flags, ...) {
   int fd, mode = 0;
-  if (flags & O_CREAT) {
+  if (has_mode(flags)) {
     va_list arg;
     va_start(arg, flags);
     mode = va_arg(arg, int);
@@ -240,7 +243,7 @@ int open(const char *pathname, int flags, ...) {
 
 int open64(const char *pathname, int flags, ...) {
   int fd, mode = 0;
-  if (flags & O_CREAT) {
+  if (has_mode(flags)) {
     va_list arg;
     va_start(arg, flags);
     mode = va_arg(arg, int);
@@ -483,13 +486,13 @@ ssize_t __pread64_chk(int fd, void *buf, size_t count, off64_t pos, size_t size)
 }
 
 int __open_2(const char *pathname, int flags) {
-  if (flags & O_CREAT) /* the mode is missing */
+  if (has_mode(flags)) /* it is missing */
     __chk_fail();
   return open(pathname, flags);
 }
 
 int __open64_2(const char *pathname, int flags) {
-  if (flags & O_CREAT)
+  if (has_mode(flags))
     __chk_fail();
   return open64(pathname, flags);
 }
