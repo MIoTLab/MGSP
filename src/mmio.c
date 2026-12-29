@@ -13,9 +13,12 @@
 #include "allocator.h"
 #include "config.h"
 #include "debug.h"
+#include "file.h"
 #include "lock.h"
 
 #define MAX_BITMAP_NUMBER 10
+
+extern struct fops_struct posix;
 
 extern struct timeval tv_begin[],tv_end[];
 extern long long call_number[];
@@ -97,33 +100,42 @@ void set_lock_policy(mmio_t *mmio, policy_l_t policy) {
   bravo_write_unlock(&mmio->rwlock);
 }
 
-/*
- * Makes the mapping, and the file below it, long enough for END. Nobody may use them meanwhile. 0 or an error.
- *
- * TODO: check conditions
- * 1. FS space
- * 2. RLIMIT_FSIZE
- * 3. interrupt
- */
+/* Makes the mapping, and the file below it, long enough for END. Nobody may use them meanwhile. 0 or an error. */
 static int grow(mmio_t *mmio, int fd, unsigned long end) {
-  unsigned long current_len = mmio->mmap_size, new_len = current_len;
+  const unsigned long most = get_max_length();
+  unsigned long current_len = mmio->mmap_size, new_len = current_len, least;
+  void *addr = MAP_FAILED;
   int s;
 
   PRINT("expend memory-mapped file: %lu", mmio->end - mmio->start);
-  if (end > TABLE_SIZE[LGD])
+  if (end > most)
     return EFBIG;
   while (new_len < end)
     new_len = new_len >= BASIC_MMAP_SIZE ? new_len << 1 : BASIC_MMAP_SIZE;
-  if (new_len > TABLE_SIZE[LGD])
-    new_len = TABLE_SIZE[LGD];
+  if (new_len > most)
+    new_len = most;
+  least = (end + TABLE_SIZE[TABLE] - 1) & ~(TABLE_SIZE[TABLE] - 1);
+  if (least > new_len)
+    least = new_len;
 
-  s = posix_fallocate(descriptor_for_writing(mmio, fd), 0, new_len);
-  if (__glibc_unlikely(s != 0))
-    return s;
-  mmio->start = mremap(mmio->start, current_len, new_len, MREMAP_MAYMOVE);
-  if (__glibc_unlikely(mmio->start == MAP_FAILED)) {
-    HANDLE_ERROR("mremap");
+  fd = descriptor_for_writing(mmio, fd);
+  s = posix_fallocate(fd, 0, new_len);
+  if (s == ENOSPC) { /* then no more than this write needs */
+    new_len = least;
+    s = posix_fallocate(fd, 0, new_len);
+    if (s == 0) /* the first attempt may have taken all that was there */
+      s = posix.ftruncate(fd, new_len) == 0 ? 0 : errno;
   }
+  if (s == 0) {
+    addr = mremap(mmio->start, current_len, new_len, MREMAP_MAYMOVE);
+    s = addr == MAP_FAILED ? errno : 0;
+  }
+  if (__glibc_unlikely(s != 0)) {
+    if (posix.ftruncate(fd, current_len) != 0)
+      PRINT("ftruncate");
+    return s;
+  }
+  mmio->start = addr;
   mmio->end = mmio->start + new_len;
   mmio->mmap_size = new_len;
 

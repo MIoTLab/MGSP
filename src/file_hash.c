@@ -34,13 +34,14 @@ static inline int get_hash_index(unsigned long ino) {
 /*
  * The MMIO of a file that has just been opened, a new one if nobody else has the file open. All of this happens with the
  * list locked: threads that open a file at the same moment must get the same MMIO, and a file that is just being closed
- * has its length only after that. EMPTY: with O_TRUNC the file loses its contents.
+ * has its length only after that. EMPTY: with O_TRUNC the file loses its contents. NULL if it cannot be mapped, for example
+ * because there is no space, with the error in errno.
  */
 mmio_t *get_mmio_hash(int fd, unsigned long dev, unsigned long ino, bool empty) {
   mmio_t *mmio;
   hash_node_t *hnode;
   struct stat statbuf;
-  int index;
+  int index, s;
 
   index = get_hash_index(ino);
   PRINT("index = %d ino = %d",index, ino);
@@ -51,26 +52,33 @@ mmio_t *get_mmio_hash(int fd, unsigned long dev, unsigned long ino, bool empty) 
     LIST_FOR_EACH_ENTRY(hnode, &file_hash[index].head, list) {
       mmio = (mmio_t *)hnode->ptr;
       if (ino == mmio->ino && dev == mmio->dev) {
-        mmio->ref++;
-        allow_writing(mmio, fd);
-        set_lock_policy(mmio, FINELOCK);
-        if (empty)
-          mmio_truncate(mmio, fd, 0);
+        s = allow_writing(mmio, fd);
+        if (__glibc_likely(s == 0)) {
+          mmio->ref++;
+          set_lock_policy(mmio, FINELOCK);
+          if (empty)
+            mmio_truncate(mmio, fd, 0);
+        }
         /* Unlock the list. */
         MUTEX_UNLOCK(&file_hash[index].mutex);
-        return mmio;
+        if (__glibc_likely(s == 0))
+          return mmio;
+        errno = s;
+        return NULL;
       }
     }
   }
 
   /* If the MMIO is not in the list, add a new one to the list. */
-  if (__glibc_unlikely(empty && posix.ftruncate(fd, 0) != 0)) {
-    HANDLE_ERROR("ftruncate");
+  mmio = NULL;
+  if ((!empty || posix.ftruncate(fd, 0) == 0) && kernel_fstat(fd, &statbuf) == 0)
+    mmio = get_new_mmio(fd, ino, statbuf.st_size);
+  if (__glibc_unlikely(mmio == NULL)) {
+    s = errno;
+    MUTEX_UNLOCK(&file_hash[index].mutex);
+    errno = s;
+    return NULL;
   }
-  if (__glibc_unlikely(kernel_fstat(fd, &statbuf) != 0)) {
-    HANDLE_ERROR("fstat");
-  }
-  mmio = get_new_mmio(fd, ino, statbuf.st_size);
   mmio->dev = dev;
   mmio->ref = 1;
   FLUSH(mmio, sizeof(mmio_t));

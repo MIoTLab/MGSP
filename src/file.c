@@ -70,6 +70,8 @@ static int libnvmmio_open(int fd, int flags, int mode) {
 
   ino = statbuf.st_ino;
   mmio = get_mmio_hash(fd, statbuf.st_dev, ino, flags & O_TRUNC);
+  if (__glibc_unlikely(mmio == NULL))
+    return errno;
   PRINT("fd = %d mmio->fsize = %d",fd, mmio->fsize);
   file = (file_t *)malloc(sizeof(file_t));
   if (__glibc_unlikely(file == NULL)) {

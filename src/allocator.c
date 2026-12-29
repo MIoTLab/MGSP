@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 #include "config.h"
 #include "debug.h"
@@ -513,46 +514,67 @@ int descriptor_for_writing(mmio_t *mmio, int fd) {
   return fd;
 }
 
-/* Another descriptor of the file has been opened. If it is the first that may write, the mapping must be made for that too. */
-void allow_writing(mmio_t *mmio, int fd) {
+/*
+ * Another descriptor of the file has been opened. If it is the first that may write, the mapping must be made for that too.
+ * 0 or an error.
+ */
+int allow_writing(mmio_t *mmio, int fd) {
   void *addr;
+  int s = 0;
 
   if (mmio->writer >= 0 || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)
-    return;
+    return 0;
   bravo_write_lock(&mmio->rwlock);
   addr = map_file(mmio->mmap_size, PROT_READ | PROT_WRITE, fd);
-  if (__glibc_unlikely(addr == MAP_FAILED || munmap(mmio->start, mmio->mmap_size) != 0)) {
-    HANDLE_ERROR("mmap");
+  if (__glibc_likely(addr != MAP_FAILED)) {
+    munmap(mmio->start, mmio->mmap_size);
+    mmio->start = addr;
+    mmio->end = addr + mmio->mmap_size;
+    mmio->writer = own_descriptor(fd); /* there may be none left, but the mapping is right now */
+  } else {
+    s = errno;
   }
-  mmio->start = addr;
-  mmio->end = addr + mmio->mmap_size;
-  mmio->writer = own_descriptor(fd); /* there may be none left, but the mapping is right now */
   bravo_write_unlock(&mmio->rwlock);
+  return s;
 }
 
+/* How long a file can become: up to the limit of the process, and as far as the tables go */
+unsigned long get_max_length(void) {
+  struct rlimit limit;
+
+  if (getrlimit(RLIMIT_FSIZE, &limit) == 0 && limit.rlim_cur < TABLE_SIZE[LGD])
+    return limit.rlim_cur;
+  return TABLE_SIZE[LGD];
+}
+
+/* The MMIO for a file that has been opened, or NULL with the error in errno */
 mmio_t *get_new_mmio(int fd, unsigned long ino, unsigned long fsize) {
   mmio_t *mmio = NULL;
-  void *addr;
-  unsigned long len;
-  int s, prot;
-  POP_PROVIDER(mmio, mmio_t, local_mmio_provider, global_mmio_list);
-  if (fsize == 0) {
-    len = DEFAULT_MMAP_SIZE;
-    s = posix_fallocate(fd, 0, len);
-    if (__glibc_unlikely(s != 0)) {
-      HANDLE_ERROR("posix_fallocate");
-    }
-  } else {
-    len = fsize;
-  }
+  void *addr = MAP_FAILED;
+  unsigned long len = fsize;
+  int s = 0, prot;
 
+  if (fsize == 0) {
+    len = get_max_length();
+    if (len > DEFAULT_MMAP_SIZE)
+      len = DEFAULT_MMAP_SIZE;
+    s = len > 0 ? posix_fallocate(fd, 0, len) : EFBIG;
+  }
   prot = get_prot(fcntl(fd, F_GETFL)); /* not what the program has asked for */
   PRINT("prot = %d", prot);
-  addr = map_file(len, prot, fd);
-  PRINT("addr = %p len = %d",addr,len);
-  if (__glibc_unlikely(addr == MAP_FAILED)) {
-    HANDLE_ERROR("mmap");
+  if (s == 0) {
+    addr = map_file(len, prot, fd);
+    if (addr == MAP_FAILED)
+      s = errno;
   }
+  PRINT("addr = %p len = %d",addr,len);
+  if (__glibc_unlikely(s != 0)) {
+    if (fsize == 0 && posix.ftruncate(fd, 0) != 0)
+      PRINT("ftruncate");
+    errno = s;
+    return NULL;
+  }
+  POP_PROVIDER(mmio, mmio_t, local_mmio_provider, global_mmio_list);
   init_radixlog(&mmio->radixlog, len);
   mmio->start = addr;
   mmio->end = addr + len;
