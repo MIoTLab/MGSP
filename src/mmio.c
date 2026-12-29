@@ -242,7 +242,6 @@ void dfs_bitmap(log_table_t* table, void* dst, void* end) {
           page_index = find_first_bit(entry->bitmap,PTRS_PER_PAGE);
         }
       }
-      free_idx_entry(entry, LOG_4K); /* with its log */
     }
     clear_bit(index,table->bitmap);
     clear_bit(index,table->bitmap_valid);
@@ -250,7 +249,6 @@ void dfs_bitmap(log_table_t* table, void* dst, void* end) {
     index2 = find_first_bit(table->bitmap_valid,PTRS_PER_TABLE);
     index = index1 < index2 ? index1 : index2;
   }
-  free_log_table(table);
   FENCE();
 }
 

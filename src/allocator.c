@@ -480,6 +480,21 @@ mmio_t *get_new_mmio(int fd, int flags, unsigned long ino,
   return mmio;
 }
 
+/* Gives back a table with all that is below it, also the logs that no bit points to and the blocks behind the end of the file. */
+static void free_tables(log_table_t *table) {
+  for (unsigned long i = 0; i < PTRS_PER_TABLE; i++) {
+    if (table->entries[i] == NULL)
+      continue;
+    if (table->type > TABLE)
+      free_tables(table->entries[i]);
+    else
+      free_idx_entry(table->entries[i], LOG_4K); /* with its log */
+  }
+  if (table->log != NULL)
+    free_log_data(table->log, LARGER_SIZE);
+  free_log_table(table);
+}
+
 void release_mmio(mmio_t *mmio, int flags, int fd) {
   int s;
   s = munmap(mmio->start, mmio->end - mmio->start);
@@ -498,6 +513,7 @@ void release_mmio(mmio_t *mmio, int flags, int fd) {
   }
   bravo_rwlock_destroy(&mmio->rwlock);
   free_log_data(mmio->bitmaplog.log,LOG_4K); 
+  free_tables(mmio->radixlog.lgd);
   init_mmio(mmio);
   PRINT("initial the mmio");
   PUSH_COLLECTOR(mmio, local_mmio_collector, global_mmio_list);
